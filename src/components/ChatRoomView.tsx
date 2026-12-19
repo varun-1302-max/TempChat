@@ -640,7 +640,7 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
   const activeCount = participants.length > 0 ? participants.length : 1;
 
   return (
-    <div className="flex-1 flex flex-col w-full bg-[#f4f7fb] dark:bg-[#030712] min-h-[calc(100dvh-4rem)] pt-16 transition-colors">
+    <div className="flex-1 flex flex-col w-full bg-[#f4f7fb] dark:bg-[#030712] min-h-[calc(100dvh-4rem)] pt-16 overflow-x-hidden transition-colors">
       {/* Main Chat Workspace Viewport — Instagram DM style full-bleed gradient */}
       <div className="max-w-4xl w-full mx-auto flex flex-col h-[calc(100dvh-4rem)] chat-gradient-bg shadow-xl sm:border-x border-black/5 dark:border-white/10 relative overflow-hidden">
         {/* Top Translucent Header Bar */}

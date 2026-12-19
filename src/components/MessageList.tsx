@@ -203,8 +203,10 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
 
     return (
       <div
-        className={`relative flex items-center gap-0.5 transition-opacity ${
-          isOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+        className={`relative items-center gap-0.5 flex-shrink-0 transition-opacity ${
+          isOpen
+            ? 'flex opacity-100'
+            : 'hidden sm:flex opacity-0 group-hover:opacity-100 focus-within:opacity-100'
         }`}
       >
         <button
@@ -340,11 +342,11 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
   };
 
   return (
-    <div className="relative flex-1 flex flex-col min-h-0 bg-transparent">
+    <div className="relative flex-1 flex flex-col min-h-0 bg-transparent overflow-x-hidden">
       <div
         ref={containerRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 flex flex-col gap-2"
+        className="flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-5 py-4 flex flex-col gap-2"
       >
         {/* Subtle Disappearing Notice Pill */}
         <div className="flex justify-center my-2">
@@ -458,7 +460,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
               )}
 
               {isSelf ? (
-                <div className="flex items-end justify-end gap-1.5 max-w-[90%] sm:max-w-lg self-end group transition-all">
+                <div className="flex items-end justify-end gap-1.5 max-w-[85%] sm:max-w-lg min-w-0 self-end group transition-all">
                   {renderActions(msg, true)}
                   <div
                     className="flex flex-col items-end min-w-0"
@@ -559,7 +561,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                   </div>
                 </div>
               ) : (
-                <div className="flex items-end gap-2 max-w-[90%] sm:max-w-lg self-start group transition-all">
+                <div className="flex items-end gap-2 max-w-[85%] sm:max-w-lg min-w-0 self-start group transition-all">
                   <div className="w-7 h-7 rounded-full bg-white/90 dark:bg-white/15 border border-black/10 dark:border-white/20 text-slate-800 dark:text-white text-[11px] font-bold flex items-center justify-center flex-shrink-0 mb-5 backdrop-blur-md shadow-xs">
                     {(msg.nickname || 'A').slice(0, 1).toUpperCase()}
                   </div>
@@ -578,7 +580,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                       className={`px-4 py-2.5 rounded-[22px] rounded-bl-[6px] shadow-sm break-words max-w-full ${
                         isDeleted
                           ? 'bg-white/70 dark:bg-black/35 backdrop-blur-md text-slate-500 dark:text-white/70 italic border border-black/10 dark:border-white/10'
-                          : 'bg-white/90 dark:bg-white/12 backdrop-blur-xl border border-black/5 dark:border-white/18 text-slate-900 dark:text-white'
+                          : 'bg-white/90 dark:bg-white/15 backdrop-blur-xl border border-black/5 dark:border-white/20 text-slate-900 dark:text-white'
                       }`}
                     >
                       {msg.reply_to_preview && !isDeleted && (
@@ -657,7 +659,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
             <span className="text-[11px] font-semibold ml-1 text-emerald-700 dark:text-emerald-300 drop-shadow-xs">
               {formatTypingLabel(otherTypingUsers)}
             </span>
-            <div className="px-3.5 py-2.5 rounded-[22px] rounded-bl-[6px] bg-white/90 dark:bg-white/12 backdrop-blur-xl border border-black/5 dark:border-white/18 shadow-sm inline-flex items-center gap-1.5">
+            <div className="px-3.5 py-2.5 rounded-[22px] rounded-bl-[6px] bg-white/90 dark:bg-white/15 backdrop-blur-xl border border-black/5 dark:border-white/20 shadow-sm inline-flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-[#0095f6] dark:bg-[#38bdf8] typing-dot" style={{ animationDelay: '0s' }} />
               <span className="w-2 h-2 rounded-full bg-[#0095f6] dark:bg-[#38bdf8] typing-dot" style={{ animationDelay: '0.18s' }} />
               <span className="w-2 h-2 rounded-full bg-[#0095f6] dark:bg-[#38bdf8] typing-dot" style={{ animationDelay: '0.36s' }} />

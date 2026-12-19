@@ -248,7 +248,7 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
 
       {/* Instagram DM Floating Pill Chat Bar */}
       <form
-        className="flex items-end gap-1.5 sm:gap-2 max-w-4xl mx-auto w-full px-1.5 py-1.5 rounded-full bg-white/85 dark:bg-black/35 backdrop-blur-2xl border border-black/10 dark:border-white/18 shadow-lg focus-within:border-[#0095f6]/60 dark:focus-within:border-[#38bdf8]/60 transition-all"
+        className="flex items-end gap-1.5 sm:gap-2 max-w-4xl mx-auto w-full px-1.5 py-1.5 rounded-full bg-white/85 dark:bg-black/35 backdrop-blur-2xl border border-black/10 dark:border-white/20 shadow-lg focus-within:border-[#0095f6]/60 dark:focus-within:border-[#38bdf8]/60 transition-all"
         onSubmit={(e) => {
           e.preventDefault();
           void handleSend();
