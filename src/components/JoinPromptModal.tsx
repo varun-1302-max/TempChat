@@ -3,7 +3,9 @@ import { sounds } from '../services/sound';
 
 interface JoinPromptModalProps {
   roomToken: string;
-  onJoin: (nickname: string) => Promise<void>;
+  requiresPassword?: boolean;
+  isLocked?: boolean;
+  onJoin: (nickname: string, password?: string) => Promise<void>;
   onCancel: () => void;
   isLoading: boolean;
   error?: string | null;
@@ -11,12 +13,15 @@ interface JoinPromptModalProps {
 
 export const JoinPromptModal: React.FC<JoinPromptModalProps> = ({
   roomToken,
+  requiresPassword = false,
+  isLocked = false,
   onJoin,
   onCancel,
   isLoading,
   error,
 }) => {
   const [nickname, setNickname] = useState('');
+  const [password, setPassword] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -28,10 +33,14 @@ export const JoinPromptModal: React.FC<JoinPromptModalProps> = ({
       setLocalError('Please choose a nickname to enter');
       return;
     }
+    if (requiresPassword && !password) {
+      setLocalError('This room requires a password');
+      return;
+    }
 
     try {
       sounds.playJoin();
-      await onJoin(clean);
+      await onJoin(clean, password.length > 0 ? password : undefined);
     } catch (err: any) {
       setLocalError(err.message || 'Failed to join room');
     }
@@ -65,6 +74,13 @@ export const JoinPromptModal: React.FC<JoinPromptModalProps> = ({
           </div>
         </div>
 
+        {isLocked && (
+          <div className="p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-xs font-medium flex items-center gap-2 border border-amber-300/60">
+            <span className="material-symbols-outlined text-[18px]">lock</span>
+            <span>This room is currently locked by the owner (invite-only).</span>
+          </div>
+        )}
+
         {(localError || error) && (
           <div className="p-3 rounded-2xl bg-error-container text-on-error-container text-xs font-medium flex items-center gap-2 animate-fade-in border border-error/20">
             <span className="material-symbols-outlined text-[18px] text-error">error</span>
@@ -93,6 +109,29 @@ export const JoinPromptModal: React.FC<JoinPromptModalProps> = ({
               />
             </div>
           </div>
+
+          {requiresPassword && (
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-on-surface-variant px-1">
+                Room Password
+              </label>
+              <div className="relative rounded-2xl border border-outline-variant bg-surface focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20 transition-all flex items-center px-3">
+                <span className="material-symbols-outlined text-[20px] text-on-surface-variant mr-2">
+                  lock
+                </span>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter room password"
+                  maxLength={128}
+                  required
+                  autoComplete="off"
+                  className="w-full py-3 bg-transparent text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none text-sm"
+                />
+              </div>
+            </div>
+          )}
 
           <div className="flex items-center justify-end gap-2 pt-2">
             <button

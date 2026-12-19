@@ -326,6 +326,67 @@ async function runTests() {
   uT();
   uB();
 
+  // Slice 3B local fallback: password & invite-only lock
+  const pwOwnerTab = new StorageMock();
+  const pwGuestTab = new StorageMock();
+  currentTabSessionStorage = pwOwnerTab;
+  const { room: pwRoom, participant: pwOwner } = await ChatService.createRoom('PwOwner', 15, {
+    password: 'secret-pass',
+  });
+  assert(pwRoom.requires_password === true, 'Local password room sets requires_password');
+
+  currentTabSessionStorage = pwGuestTab;
+  let localBadPw = false;
+  try {
+    await ChatService.joinRoom(pwRoom.room_token, 'PwGuest', 'wrong');
+  } catch (err: any) {
+    if (err.message.includes('password')) localBadPw = true;
+  }
+  assert(localBadPw, 'Local fallback rejects wrong room password');
+
+  await ChatService.updateRoomSettings(pwRoom, pwOwner, { isLocked: true });
+  let localLocked = false;
+  try {
+    await ChatService.joinRoom(pwRoom.room_token, 'PwGuest', 'secret-pass');
+  } catch (err: any) {
+    if (err.message.includes('locked')) localLocked = true;
+  }
+  assert(localLocked, 'Local fallback locked room blocks join even with right password');
+
+  await ChatService.updateRoomSettings(pwRoom, pwOwner, { isLocked: false });
+  const { participant: pwGuest } = await ChatService.joinRoom(pwRoom.room_token, 'PwGuest', 'secret-pass');
+  assert(pwGuest.nickname === 'PwGuest', 'Local fallback allows join when unlocked with right password');
+
+  // Verify PBKDF2 metadata format stored locally (not plaintext / not bare SHA-256)
+  const localSecrets = JSON.parse(localStorage.getItem('tempchat_local_room_secrets') || '{}');
+  assert(
+    typeof localSecrets[pwRoom.id] === 'string' && localSecrets[pwRoom.id].startsWith('pbkdf2-sha256:100000:'),
+    'Local fallback stores explicit PBKDF2 SHA-256 100k-iteration hash'
+  );
+
+  // Local updateRoomSettings rejects invalid session token
+  let localBadSettingsToken = false;
+  try {
+    await ChatService.updateRoomSettings(pwRoom, { ...pwOwner, session_token: 'spoofed-token' }, { isLocked: true });
+  } catch (err: any) {
+    if (err.message.includes('session token')) localBadSettingsToken = true;
+  }
+  assert(localBadSettingsToken, 'Local updateRoomSettings rejects invalid session token');
+
+  // Expired local room secret purged while active room secret retained
+  const { room: expPwRoom } = await ChatService.createRoom('ExpPwOwner', 10, { password: 'exp-secret' });
+  const localRoomsAll = JSON.parse(localStorage.getItem('tempchat_local_rooms') || '[]');
+  const expIdx = localRoomsAll.findIndex((r: any) => r.id === expPwRoom.id);
+  if (expIdx >= 0) {
+    localRoomsAll[expIdx].expires_at = new Date(Date.now() - 1000).toISOString();
+    localStorage.setItem('tempchat_local_rooms', JSON.stringify(localRoomsAll));
+  }
+  await ChatService.getRoomByToken(expPwRoom.room_token);
+  const secretsAfterExp = JSON.parse(localStorage.getItem('tempchat_local_room_secrets') || '{}');
+  assert(!(expPwRoom.id in secretsAfterExp) && pwRoom.id in secretsAfterExp, 'Expired local room purges its password secret while keeping active secrets');
+
+  await ChatService.destroyRoom(pwRoom, pwOwner.session_token);
+
   // Server 403 and network failure preserve local sessionStorage state
   const origWindowLocation = (globalThis as any).location;
   const origFetchForDestroy = globalThis.fetch;

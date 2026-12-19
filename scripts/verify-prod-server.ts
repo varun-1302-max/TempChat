@@ -1,7 +1,7 @@
 import http from 'http';
 import { spawn, type ChildProcess } from 'child_process';
 import { WebSocket } from 'ws';
-import { createTempChatCore } from '../server/core.ts';
+import { createTempChatCore, hashPassword, verifyPassword } from '../server/core.ts';
 
 const PORT = Number(process.env.PORT) || 3847;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -619,6 +619,167 @@ async function verify() {
       assert(g2Del.status === 200, 'New owner after transfer can delete room');
       wsOwner.close();
       wsG2.close();
+
+      // Slice 3B: Room passwords, scrypt hashing, failed-attempt 429, invite-only lock & unlock
+      console.log('\n8b. Slice 3B Passwords, Lock (Invite-Only) & Custom Duration...');
+      const cPw = await (await fetch(`${tBase}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'SecOwner', durationMinutes: 17, password: 'correct-horse-battery' }),
+      })).json();
+      assert(cPw.room.requires_password === true && !('passwordHash' in cPw.room) && !('password' in cPw.room), 'Password room sets requires_password without leaking hash');
+
+      const getPwRoom = await (await fetch(`${tBase}/api/rooms/${cPw.room.room_token}`)).json();
+      assert(getPwRoom.requires_password === true && !('passwordHash' in getPwRoom), 'GET room exposes requires_password only');
+
+      const wrongPw = await fetch(`${tBase}/api/rooms/${cPw.room.room_token}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'Intruder', password: 'wrong' }),
+      });
+      assert(wrongPw.status === 401, 'Wrong room password rejected with 401');
+
+      const rightPw = await fetch(`${tBase}/api/rooms/${cPw.room.room_token}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'Allowed', password: 'correct-horse-battery' }),
+      });
+      assert(rightPw.status === 200, 'Correct room password allows join (200)');
+      const allowedData = await rightPw.json();
+
+      // Non-owner cannot lock room
+      const badLock = await fetch(`${tBase}/api/rooms/${cPw.room.id}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': allowedData.participant.session_token },
+        body: JSON.stringify({ isLocked: true }),
+      });
+      assert(badLock.status === 403, 'Non-owner room lock rejected with 403');
+
+      // Owner locks room -> new joins blocked (403)
+      const okLock = await fetch(`${tBase}/api/rooms/${cPw.room.id}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': cPw.participant.session_token },
+        body: JSON.stringify({ isLocked: true }),
+      });
+      assert(okLock.status === 200 && (await okLock.json()).is_locked === true, 'Owner can lock room');
+
+      const lockedJoin = await fetch(`${tBase}/api/rooms/${cPw.room.room_token}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'Late', password: 'correct-horse-battery' }),
+      });
+      assert(lockedJoin.status === 403, 'Locked room blocks new join even with right password (403)');
+
+      // Unlock + password brute-force 429
+      await fetch(`${tBase}/api/rooms/${cPw.room.id}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': cPw.participant.session_token },
+        body: JSON.stringify({ isLocked: false }),
+      });
+
+      // Server hashPassword / verifyPassword malformed hash checks
+      const validHash = await hashPassword('pw-check-123');
+      assert(await verifyPassword('pw-check-123', validHash), 'verifyPassword accepts valid scrypt hash');
+      assert(!(await verifyPassword('wrong', validHash)), 'verifyPassword rejects wrong password');
+      assert(!(await verifyPassword('pw-check-123', 'not-a-hash')), 'verifyPassword rejects malformed hash');
+      assert(!(await verifyPassword('pw-check-123', 'zzzz:abcd')), 'verifyPassword rejects non-hex salt/key');
+      assert(!(await verifyPassword('pw-check-123', `${'0'.repeat(32)}:${'0'.repeat(16)}`)), 'verifyPassword rejects wrong-length key');
+
+      // Successful password attempts must not consume failure budget
+      let allSuccessOk = true;
+      for (let i = 0; i < 6; i++) {
+        const okRes = await fetch(`${tBase}/api/rooms/${cPw.room.room_token}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nickname: `Ok${i}`, password: 'correct-horse-battery' }),
+        });
+        if (okRes.status !== 200) allSuccessOk = false;
+      }
+      assert(allSuccessOk, 'Successful password joins do not consume failure budget');
+
+      // Concurrent wrong-password burst capped at 5 via in-flight reservation
+      const burstResults = await Promise.all(
+        Array.from({ length: 10 }, (_, i) =>
+          fetch(`${tBase}/api/rooms/${cPw.room.room_token}/join`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ nickname: `Burst${i}`, password: `bad-${i}` }),
+          }).then((r) => r.status)
+        )
+      );
+      const count401 = burstResults.filter((s) => s === 401).length;
+      const count429 = burstResults.filter((s) => s === 429).length;
+      assert(count401 <= 5 && count429 >= 5, `Concurrent wrong-password burst capped (401=${count401}, 429=${count429})`);
+
+      // Independent password failure limits across two rooms
+      const cPw2 = await (await fetch(`${tBase}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'OtherOwner', durationMinutes: 10, password: 'other-password' }),
+      })).json();
+      const otherRoomJoin = await fetch(`${tBase}/api/rooms/${cPw2.room.room_token}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'OtherGuest', password: 'other-password' }),
+      });
+      assert(otherRoomJoin.status === 200, 'Password limit on room A does not block room B');
+
+      // TOCTOU race check: join + immediate lock on room B
+      const [raceJoin, raceLock] = await Promise.all([
+        fetch(`${tBase}/api/rooms/${cPw2.room.room_token}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nickname: 'Racer', password: 'other-password' }),
+        }),
+        fetch(`${tBase}/api/rooms/${cPw2.room.id}/settings`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': cPw2.participant.session_token },
+          body: JSON.stringify({ isLocked: true }),
+        }),
+      ]);
+      assert(raceLock.status === 200 && (raceJoin.status === 403 || raceJoin.status === 200), `Join/lock race handled cleanly (join=${raceJoin.status})`);
+
+      // Old owner cannot change settings after ownership transfer
+      await fetch(`${tBase}/api/rooms/${cPw2.room.id}/leave`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': cPw2.participant.session_token },
+        body: JSON.stringify({ participantId: cPw2.participant.id }),
+      });
+      const oldOwnerSettings = await fetch(`${tBase}/api/rooms/${cPw2.room.id}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': cPw2.participant.session_token },
+        body: JSON.stringify({ isLocked: false }),
+      });
+      assert(oldOwnerSettings.status === 401 || oldOwnerSettings.status === 403, 'Old owner cannot change settings after leaving/transfer');
+
+      // TOCTOU race check: join + immediate delete leaves zero detached rooms
+      const cRaceDel = await (await fetch(`${tBase}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'DelOwner', durationMinutes: 10, password: 'del-password' }),
+      })).json();
+      await Promise.all([
+        fetch(`${tBase}/api/rooms/${cRaceDel.room.room_token}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nickname: 'DelRacer', password: 'del-password' }),
+        }),
+        fetch(`${tBase}/api/rooms/${cRaceDel.room.id}`, {
+          method: 'DELETE',
+          headers: { 'X-Session-Token': cRaceDel.participant.session_token },
+        }),
+      ]);
+      const checkDelGone = await fetch(`${tBase}/api/rooms/${cRaceDel.room.room_token}`);
+      assert(checkDelGone.status === 404, 'Join/delete race leaves deleted room gone (404)');
+
+      await fetch(`${tBase}/api/rooms/${cPw2.room.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Session-Token': (await otherRoomJoin.json()).participant.session_token },
+      });
+      await fetch(`${tBase}/api/rooms/${cPw.room.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Session-Token': cPw.participant.session_token },
+      });
 
       // Auto-expiry closes WS & cleans maps
       const c2 = await (await fetch(`${tBase}/api/rooms`, {

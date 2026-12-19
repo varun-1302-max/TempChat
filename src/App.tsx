@@ -28,6 +28,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
 
   const [promptToken, setPromptToken] = useState<string | null>(null);
+  const [promptRequiresPassword, setPromptRequiresPassword] = useState(false);
+  const [promptIsLocked, setPromptIsLocked] = useState(false);
   const [showSupabaseModal, setShowSupabaseModal] = useState(false);
   const [, setConfigVersion] = useState(0);
 
@@ -103,6 +105,8 @@ export default function App() {
       }
 
       setPromptToken(token);
+      setPromptRequiresPassword(Boolean(room.requires_password));
+      setPromptIsLocked(Boolean(room.is_locked));
       setIsLoading(false);
     } catch {
       setAppState('expired');
@@ -141,7 +145,7 @@ export default function App() {
     }
   };
 
-  const handleJoinRoom = async (token: string, nickname?: string) => {
+  const handleJoinRoom = async (token: string, nickname?: string, password?: string) => {
     if (!nickname) {
       setPromptToken(token);
       return;
@@ -151,10 +155,12 @@ export default function App() {
     setError(null);
 
     try {
-      const { room, participant } = await ChatService.joinRoom(token, nickname);
+      const { room, participant } = await ChatService.joinRoom(token, nickname, password);
       setCurrentRoom(room);
       setCurrentParticipant(participant);
       setPromptToken(null);
+      setPromptRequiresPassword(false);
+      setPromptIsLocked(false);
       setAppState('chat');
 
       const newUrl = `/?room=${room.room_token}`;
@@ -255,11 +261,15 @@ export default function App() {
         <Suspense fallback={null}>
           <JoinPromptModal
             roomToken={promptToken}
+            requiresPassword={promptRequiresPassword}
+            isLocked={promptIsLocked}
             isLoading={isLoading}
             error={error}
-            onJoin={(nick) => handleJoinRoom(promptToken, nick)}
+            onJoin={(nick, pw) => handleJoinRoom(promptToken, nick, pw)}
             onCancel={() => {
               setPromptToken(null);
+              setPromptRequiresPassword(false);
+              setPromptIsLocked(false);
               handleBackHome();
             }}
           />

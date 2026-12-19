@@ -6,7 +6,7 @@ import { ChatService } from '../services/chatService';
 
 interface HomeViewProps {
   onCreateRoom: (nickname: string, durationMinutes: number, options?: RoomOptions) => Promise<void>;
-  onJoinRoom: (token: string, nickname?: string) => Promise<void>;
+  onJoinRoom: (token: string, nickname?: string, password?: string) => Promise<void>;
   isLoading: boolean;
   error?: string | null;
 }
@@ -19,10 +19,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
 }) => {
   const [nickname, setNickname] = useState('');
   const [selectedDuration, setSelectedDuration] = useState<number>(60); // default 1 hour
+  const [useCustomDuration, setUseCustomDuration] = useState(false);
+  const [customMinutes, setCustomMinutes] = useState('30');
+  const [roomPassword, setRoomPassword] = useState('');
+  const [startLocked, setStartLocked] = useState(false);
   const [burnOnExit, setBurnOnExit] = useState(true);
   const [liveTyping, setLiveTyping] = useState(true);
   const [joinCode, setJoinCode] = useState('');
   const [joinNickname, setJoinNickname] = useState('');
+  const [joinPassword, setJoinPassword] = useState('');
+  const [needsJoinPassword, setNeedsJoinPassword] = useState(false);
   const [activeTab, setActiveTab] = useState<'create' | 'join'>('create');
   const [validationError, setValidationError] = useState<string | null>(null);
 
@@ -36,12 +42,30 @@ export const HomeView: React.FC<HomeViewProps> = ({
       return;
     }
 
+    let duration = selectedDuration;
+    if (useCustomDuration) {
+      const parsed = Math.floor(Number(customMinutes));
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 1440) {
+        setValidationError('Custom duration must be between 1 and 1440 minutes');
+        return;
+      }
+      duration = parsed;
+    }
+
+    if (roomPassword.length > 128) {
+      setValidationError('Room password must be 128 characters or fewer');
+      return;
+    }
+
     try {
       sounds.playJoin();
-      await onCreateRoom(trimmed, selectedDuration, {
+      await onCreateRoom(trimmed, duration, {
         burnOnExit,
         typingEnabled: liveTyping,
+        isLocked: startLocked,
+        ...(roomPassword.length > 0 ? { password: roomPassword } : {}),
       });
+      setRoomPassword('');
     } catch (err: any) {
       setValidationError(err.message || 'Failed to create room');
     }
@@ -67,9 +91,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
     try {
       sounds.playJoin();
-      await onJoinRoom(code, trimmedNick);
+      await onJoinRoom(code, trimmedNick, joinPassword.length > 0 ? joinPassword : undefined);
+      setJoinPassword('');
+      setNeedsJoinPassword(false);
     } catch (err: any) {
-      setValidationError(err.message || 'Room not found or expired');
+      const msg = err.message || 'Room not found or expired';
+      if (msg.toLowerCase().includes('password')) {
+        setNeedsJoinPassword(true);
+      }
+      setValidationError(msg);
     }
   };
 
@@ -112,6 +142,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
             onClick={() => {
               setActiveTab('create');
               setValidationError(null);
+              setJoinPassword('');
+              setNeedsJoinPassword(false);
             }}
             className={`flex-1 py-2.5 rounded-xl text-sm font-semibold transition-all duration-200 ${
               activeTab === 'create'
@@ -126,6 +158,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             onClick={() => {
               setActiveTab('join');
               setValidationError(null);
+              setRoomPassword('');
             }}
             className={`flex-1 py-2.5 rounded-xl text-sm font-semibold transition-all duration-200 ${
               activeTab === 'join'
@@ -178,12 +211,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 </label>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   {EXPIRATION_OPTIONS.map((opt) => {
-                    const isSelected = selectedDuration === opt.valueMinutes;
+                    const isSelected = !useCustomDuration && selectedDuration === opt.valueMinutes;
                     return (
                       <button
                         key={opt.valueMinutes}
                         type="button"
-                        onClick={() => setSelectedDuration(opt.valueMinutes)}
+                        onClick={() => {
+                          setUseCustomDuration(false);
+                          setSelectedDuration(opt.valueMinutes);
+                        }}
                         className={`py-2.5 px-3 rounded-2xl text-xs font-semibold transition-all duration-150 flex flex-col items-center gap-1 border ${
                           isSelected
                             ? 'bg-primary text-white border-primary shadow-sm'
@@ -198,10 +234,78 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     );
                   })}
                 </div>
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setUseCustomDuration((v) => !v)}
+                    className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border transition-colors ${
+                      useCustomDuration
+                        ? 'bg-primary/15 text-primary border-primary/40'
+                        : 'text-on-surface-variant border-outline-variant/60 hover:bg-surface-container'
+                    }`}
+                  >
+                    Custom (1–1440 min)
+                  </button>
+                  {useCustomDuration && (
+                    <input
+                      type="number"
+                      min={1}
+                      max={1440}
+                      value={customMinutes}
+                      onChange={(e) => setCustomMinutes(e.target.value)}
+                      aria-label="Custom room duration in minutes"
+                      className="w-24 py-1 px-2.5 rounded-xl bg-surface border border-outline-variant text-xs font-mono text-on-surface focus:outline-none focus:border-primary"
+                    />
+                  )}
+                </div>
+              </div>
+
+              {/* Optional Room Password */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-on-surface-variant px-1">
+                  Room Password (optional)
+                </label>
+                <div className="relative flex items-center rounded-2xl bg-surface border border-outline-variant focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20 transition-all">
+                  <span className="material-symbols-outlined text-[20px] text-on-surface-variant ml-3.5">
+                    lock
+                  </span>
+                  <input
+                    type="password"
+                    value={roomPassword}
+                    onChange={(e) => setRoomPassword(e.target.value)}
+                    placeholder="Leave empty for open link"
+                    maxLength={128}
+                    autoComplete="new-password"
+                    className="w-full py-2.5 px-3 bg-transparent text-sm text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none"
+                  />
+                </div>
               </div>
 
               {/* Privacy Preferences */}
               <div className="pt-2 border-t border-outline-variant/40 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex flex-col">
+                    <span className="text-xs font-semibold text-on-surface">Invite-Only Lock</span>
+                    <span className="text-[11px] text-on-surface-variant">
+                      Block new joins until you unlock the room
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={startLocked}
+                    onClick={() => setStartLocked(!startLocked)}
+                    className={`w-11 h-6 rounded-full transition-colors relative focus:outline-none ${
+                      startLocked ? 'bg-primary' : 'bg-outline-variant'
+                    }`}
+                  >
+                    <span
+                      className={`block w-5 h-5 rounded-full bg-white shadow-sm transition-transform ${
+                        startLocked ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
                 <div className="flex items-center justify-between">
                   <div className="flex flex-col">
                     <span className="text-xs font-semibold text-on-surface">Burn on Exit</span>
@@ -308,6 +412,29 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   />
                 </div>
               </div>
+
+              {/* Optional Password for Joining */}
+              {needsJoinPassword && (
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-on-surface-variant px-1">
+                    Room Password
+                  </label>
+                  <div className="relative flex items-center rounded-2xl bg-surface border border-outline-variant focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20 transition-all">
+                    <span className="material-symbols-outlined text-[20px] text-on-surface-variant ml-3.5">
+                      lock
+                    </span>
+                    <input
+                      type="password"
+                      value={joinPassword}
+                      onChange={(e) => setJoinPassword(e.target.value)}
+                      placeholder="Enter room password"
+                      maxLength={128}
+                      autoComplete="off"
+                      className="w-full py-3 px-3 bg-transparent text-sm text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
 
               {/* Submit Button */}
               <button

@@ -21,6 +21,7 @@ export interface RoomSubscriptionCallbacks {
   onSystemEvent: (text: string) => void;
   onTyping: (typingUsers: TypingUser[]) => void;
   onOwnerChanged?: (ownerId: string) => void;
+  onRoomSettings?: (settings: { is_locked: boolean }) => void;
   onRemoved?: () => void;
   onRoomExpired: () => void;
   onConnectionStatus?: (status: ConnectionStatus) => void;
@@ -69,8 +70,96 @@ const rateLimiter = new MessageRateLimiter();
 // ==============================================================================
 
 const LOCAL_ROOMS_KEY = 'tempchat_local_rooms';
+const LOCAL_ROOM_SECRETS_KEY = 'tempchat_local_room_secrets';
 const LOCAL_PARTICIPANTS_KEY = 'tempchat_local_participants';
 const LOCAL_MESSAGES_KEY = 'tempchat_local_messages';
+
+const PBKDF2_ALGO = 'pbkdf2-sha256';
+const PBKDF2_MIN_ITERATIONS = 100_000;
+const HEX_32_RE = /^[0-9a-f]{32}$/i;
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+async function derivePbkdf2Key(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: salt as BufferSource, iterations, hash: 'SHA-256' },
+    keyMaterial,
+    256
+  );
+  return new Uint8Array(bits);
+}
+
+async function hashLocalPassword(password: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const derived = await derivePbkdf2Key(password, salt, PBKDF2_MIN_ITERATIONS);
+  return `${PBKDF2_ALGO}:${PBKDF2_MIN_ITERATIONS}:${bytesToHex(salt)}:${bytesToHex(derived)}`;
+}
+
+async function verifyLocalPassword(password: string, stored: string): Promise<boolean> {
+  if (typeof password !== 'string' || typeof stored !== 'string') return false;
+  try {
+    const parts = stored.split(':');
+    if (parts.length !== 4) return false;
+    const [algo, iterRaw, saltHex, keyHex] = parts;
+    if (algo !== PBKDF2_ALGO) return false;
+    const iterations = Number(iterRaw);
+    if (!Number.isInteger(iterations) || iterations < PBKDF2_MIN_ITERATIONS || iterations > 1_000_000) {
+      return false;
+    }
+    if (!HEX_32_RE.test(saltHex) || !HEX_64_RE.test(keyHex)) return false;
+    const salt = hexToBytes(saltHex);
+    const expected = hexToBytes(keyHex);
+    const derived = await derivePbkdf2Key(password, salt, iterations);
+    return constantTimeEqualBytes(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function getLocalSecrets(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(LOCAL_ROOM_SECRETS_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function setLocalSecrets(secrets: Record<string, string>): void {
+  try {
+    localStorage.setItem(LOCAL_ROOM_SECRETS_KEY, JSON.stringify(secrets));
+  } catch {
+    // ignore storage errors
+  }
+}
 const MAX_RECONNECT_ATTEMPTS = 12;
 const WS_CLOSE_EXPIRED = 4000;
 const WS_CLOSE_UNAUTHORIZED = 4001;
@@ -109,6 +198,17 @@ function cleanupLocalExpired(): void {
       LOCAL_MESSAGES_KEY,
       getLocalData<Message>(LOCAL_MESSAGES_KEY).filter((m) => !expiredRoomIds.has(m.room_id))
     );
+    const secrets = getLocalSecrets();
+    let secretsChanged = false;
+    for (const id of expiredRoomIds) {
+      if (id in secrets) {
+        delete secrets[id];
+        secretsChanged = true;
+      }
+    }
+    if (secretsChanged) {
+      setLocalSecrets(secrets);
+    }
   }
 }
 
@@ -156,6 +256,8 @@ if (localBroadcastChannel) {
       listeners.forEach((e) => e.callbacks.onTyping(data.typingUsers));
     } else if (data.type === 'OWNER_CHANGED' && data.ownerId) {
       listeners.forEach((e) => e.callbacks.onOwnerChanged?.(data.ownerId));
+    } else if (data.type === 'ROOM_SETTINGS' && typeof data.is_locked === 'boolean') {
+      listeners.forEach((e) => e.callbacks.onRoomSettings?.({ is_locked: data.is_locked }));
     } else if (data.type === 'REMOVED' && typeof data.participantId === 'string' && data.participantId) {
       // Only kick the matching participant if their record was actually removed from local store
       const stillPresent = getLocalData<Participant>(LOCAL_PARTICIPANTS_KEY).some(
@@ -319,6 +421,11 @@ export class ChatService {
     if (!cleanNick) throw new Error('Nickname is required');
     const burnOnExit = options?.burnOnExit ?? true;
     const typingEnabled = options?.typingEnabled ?? true;
+    const isLocked = options?.isLocked ?? false;
+    const password = typeof options?.password === 'string' && options.password.length > 0 ? options.password : undefined;
+    if (password && password.length > 128) {
+      throw new Error('Password must be 128 characters or fewer');
+    }
 
     const supabase = await ensureSupabaseClient();
 
@@ -367,7 +474,14 @@ export class ChatService {
     // 2. BUILT-IN BACKEND SERVER
     const serverRes = await fetchServer<{ room: Room; participant: Participant }>('/api/rooms', {
       method: 'POST',
-      body: JSON.stringify({ nickname: cleanNick, durationMinutes, burnOnExit, typingEnabled }),
+      body: JSON.stringify({
+        nickname: cleanNick,
+        durationMinutes,
+        burnOnExit,
+        typingEnabled,
+        isLocked,
+        ...(password ? { password } : {}),
+      }),
     });
 
     if (serverRes.reachable) {
@@ -396,7 +510,15 @@ export class ChatService {
       owner_id: newPartId,
       burn_on_exit: burnOnExit,
       typing_enabled: typingEnabled,
+      requires_password: Boolean(password),
+      is_locked: isLocked,
     };
+
+    if (password) {
+      const secrets = getLocalSecrets();
+      secrets[newRoom.id] = await hashLocalPassword(password);
+      setLocalSecrets(secrets);
+    }
 
     const newPart: Participant = {
       id: newPartId,
@@ -472,7 +594,11 @@ export class ChatService {
   /**
    * Join an existing active room
    */
-  static async joinRoom(roomToken: string, nickname: string): Promise<{ room: Room; participant: Participant }> {
+  static async joinRoom(
+    roomToken: string,
+    nickname: string,
+    password?: string
+  ): Promise<{ room: Room; participant: Participant }> {
     const cleanNick = sanitizeMessage(nickname).slice(0, 30);
     if (!cleanNick) throw new Error('Nickname is required');
 
@@ -525,7 +651,10 @@ export class ChatService {
       `/api/rooms/${encodeURIComponent(cleanToken)}/join`,
       {
         method: 'POST',
-        body: JSON.stringify({ nickname: cleanNick }),
+        body: JSON.stringify({
+          nickname: cleanNick,
+          ...(password ? { password } : {}),
+        }),
       }
     );
 
@@ -539,6 +668,16 @@ export class ChatService {
     }
 
     // 3. OFFLINE / NODE TEST FALLBACK
+    if (room.is_locked) {
+      throw new Error('This room is locked by the owner');
+    }
+    if (room.requires_password) {
+      const secrets = getLocalSecrets();
+      const storedHash = secrets[room.id];
+      if (!password || !storedHash || !(await verifyLocalPassword(password, storedHash))) {
+        throw new Error('Incorrect room password');
+      }
+    }
     const sessionToken = generateSessionToken();
     const now = new Date();
 
@@ -1037,6 +1176,8 @@ export class ChatService {
               callbacks.onTyping(data.typingUsers);
             } else if (data.type === 'OWNER_CHANGED' && data.ownerId) {
               callbacks.onOwnerChanged?.(data.ownerId);
+            } else if (data.type === 'ROOM_SETTINGS' && typeof data.is_locked === 'boolean') {
+              callbacks.onRoomSettings?.({ is_locked: data.is_locked });
             } else if (data.type === 'EXPIRED') {
               fireExpired();
             }
@@ -1395,6 +1536,61 @@ export class ChatService {
   }
 
   /**
+   * Owner-only: update room access settings (invite-only lock)
+   */
+  static async updateRoomSettings(
+    room: Room,
+    caller: Participant,
+    settings: { isLocked: boolean }
+  ): Promise<Room> {
+    const serverRes = await fetchServer<Room>(
+      `/api/rooms/${encodeURIComponent(room.id)}/settings`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ isLocked: settings.isLocked }),
+      },
+      caller.session_token
+    );
+
+    if (serverRes.reachable) {
+      if (!serverRes.ok || !serverRes.data?.id) {
+        throw new Error(serverRes.error || 'Failed to update room settings');
+      }
+      return serverRes.data;
+    }
+
+    if (serverBackedRooms.has(room.id)) {
+      throw new Error('Unable to reach server.');
+    }
+
+    const allRooms = getLocalData<Room>(LOCAL_ROOMS_KEY);
+    const stored = allRooms.find((r) => r.id === room.id);
+    if (!stored) throw new Error('Room expired or not found');
+    const allParts = getLocalData<Participant>(LOCAL_PARTICIPANTS_KEY);
+    const verifiedCaller = caller.session_token
+      ? allParts.find((p) => p.room_id === room.id && p.session_token === caller.session_token)
+      : undefined;
+    if (!verifiedCaller) {
+      throw new Error('Valid room session token required');
+    }
+    if (!stored.owner_id || stored.owner_id !== verifiedCaller.id) {
+      throw new Error('Only the room owner can change room settings');
+    }
+
+    stored.is_locked = settings.isLocked;
+    setLocalData(LOCAL_ROOMS_KEY, allRooms);
+    if (localBroadcastChannel) {
+      localBroadcastChannel.postMessage({ roomId: room.id, type: 'ROOM_SETTINGS', is_locked: stored.is_locked });
+      localBroadcastChannel.postMessage({
+        roomId: room.id,
+        type: 'SYSTEM',
+        text: stored.is_locked ? 'Room locked by the owner (invite-only)' : 'Room unlocked by the owner',
+      });
+    }
+    return stored;
+  }
+
+  /**
    * Owner-only: remove a participant and revoke their session
    */
   static async removeParticipant(
@@ -1576,6 +1772,11 @@ export class ChatService {
       LOCAL_MESSAGES_KEY,
       getLocalData<Message>(LOCAL_MESSAGES_KEY).filter((m) => m.room_id !== room.id)
     );
+    const secrets = getLocalSecrets();
+    if (room.id in secrets) {
+      delete secrets[room.id];
+      setLocalSecrets(secrets);
+    }
     activeLocalTyping.delete(room.id);
 
     if (localBroadcastChannel) {

@@ -153,6 +153,7 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
   const [messages, setMessages] = useState<Message[]>([]);
   const [participants, setParticipants] = useState<{ id: string; nickname: string; online?: boolean }[]>([]);
   const [ownerId, setOwnerId] = useState<string | undefined>(room.owner_id);
+  const [isLocked, setIsLocked] = useState<boolean>(Boolean(room.is_locked));
   const [typingUsers, setTypingUsers] = useState<TypingUser[]>([]);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connected');
   const [reconnectNonce, setReconnectNonce] = useState(0);
@@ -309,6 +310,9 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
       },
       onOwnerChanged: (nextOwnerId) => {
         setOwnerId(nextOwnerId);
+      },
+      onRoomSettings: (settings) => {
+        setIsLocked(settings.is_locked);
       },
       onRemoved: () => {
         if (onRoomRemoved) onRoomRemoved();
@@ -490,6 +494,16 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
     [room, participant, showToast]
   );
 
+  const handleToggleLock = useCallback(async () => {
+    try {
+      const updated = await ChatService.updateRoomSettings(room, participant, { isLocked: !isLocked });
+      setIsLocked(Boolean(updated.is_locked));
+      showToast(updated.is_locked ? 'Room locked (invite-only)' : 'Room unlocked');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to update room settings');
+    }
+  }, [room, participant, isLocked, showToast]);
+
   const isOwner = !ownerId || ownerId === participant.id;
 
   const handleOpenShareModal = useCallback(() => {
@@ -545,8 +559,16 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
             </div>
 
             <div className="flex flex-col min-w-0">
-              <span className="text-sm sm:text-base font-bold text-on-surface truncate">
-                Room {room.room_token}
+              <span className="text-sm sm:text-base font-bold text-on-surface truncate flex items-center gap-1.5">
+                <span className="truncate">Room {room.room_token}</span>
+                {isLocked && (
+                  <span
+                    className="material-symbols-outlined text-[15px] text-amber-500 flex-shrink-0"
+                    title="Room locked (invite-only)"
+                  >
+                    lock
+                  </span>
+                )}
               </span>
               <span
                 className={`text-xs font-medium flex items-center gap-1.5 ${
@@ -702,6 +724,20 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
                   );
                 })}
               </ul>
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleLock()}
+                  className="mt-2 pt-2 border-t border-outline-variant/40 w-full flex items-center justify-between text-xs font-medium text-on-surface hover:text-primary transition-colors px-1"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <span className="material-symbols-outlined text-[16px]">
+                      {isLocked ? 'lock_open' : 'lock'}
+                    </span>
+                    <span>{isLocked ? 'Unlock room' : 'Lock room (invite-only)'}</span>
+                  </span>
+                </button>
+              )}
             </div>
           )}
         </div>

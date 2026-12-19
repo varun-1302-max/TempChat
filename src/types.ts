@@ -7,11 +7,15 @@ export interface Room {
   owner_id?: string;
   burn_on_exit?: boolean;
   typing_enabled?: boolean;
+  requires_password?: boolean;
+  is_locked?: boolean;
 }
 
 export interface RoomOptions {
   burnOnExit?: boolean;
   typingEnabled?: boolean;
+  password?: string;
+  isLocked?: boolean;
 }
 
 export interface Participant {

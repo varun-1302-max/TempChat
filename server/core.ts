@@ -11,6 +11,8 @@ export interface Room {
   owner_id?: string;
   burn_on_exit?: boolean;
   typing_enabled?: boolean;
+  requires_password?: boolean;
+  is_locked?: boolean;
 }
 
 export interface Participant {
@@ -56,6 +58,7 @@ export interface TypingUser {
 
 interface RoomStore {
   room: Room;
+  passwordHash: string | null;
   participants: Map<string, Participant>;
   revokedSessionTokens: Set<string>;
   messages: Message[];
@@ -94,6 +97,7 @@ const ROOM_TOKEN_RE = /^tc-[a-z0-9]{4}-[a-z0-9]{4}$/;
 
 const ROUTE_ROOM_TOKEN = /^\/api\/rooms\/([^/]+)$/;
 const ROUTE_ROOM_JOIN = /^\/api\/rooms\/([^/]+)\/join$/;
+const ROUTE_ROOM_SETTINGS = /^\/api\/rooms\/([^/]+)\/settings$/;
 const ROUTE_ROOM_MESSAGES = /^\/api\/rooms\/([^/]+)\/messages$/;
 const ROUTE_ROOM_MESSAGE_ID = /^\/api\/rooms\/([^/]+)\/messages\/([^/]+)$/;
 const ROUTE_ROOM_MESSAGE_REACTIONS = /^\/api\/rooms\/([^/]+)\/messages\/([^/]+)\/reactions$/;
@@ -146,6 +150,9 @@ const CREATE_ROOM_WINDOW_MS = 60_000;
 const CREATE_ROOM_LIMIT = 15;
 const JOIN_ROOM_WINDOW_MS = 60_000;
 const JOIN_ROOM_LIMIT = 30;
+const PASSWORD_FAIL_WINDOW_MS = 60_000;
+const PASSWORD_FAIL_LIMIT = 5;
+const MAX_PASSWORD_LENGTH = 128;
 const TYPING_TTL_MS = 3000;
 const WS_CLOSE_EXPIRED = 4000;
 const WS_CLOSE_UNAUTHORIZED = 4001;
@@ -159,6 +166,23 @@ class SlidingWindowLimiter {
   constructor(limit: number, windowMs: number) {
     this.limit = limit;
     this.windowMs = windowMs;
+  }
+
+  activeCount(key: string): number {
+    const now = Date.now();
+    const list = this.buckets.get(key);
+    if (!list) return 0;
+    const active = list.filter((t) => now - t < this.windowMs);
+    if (active.length === 0) {
+      this.buckets.delete(key);
+      return 0;
+    }
+    this.buckets.set(key, active);
+    return active.length;
+  }
+
+  isLimited(key: string): boolean {
+    return this.activeCount(key) >= this.limit;
   }
 
   allow(key: string): boolean {
@@ -233,6 +257,51 @@ export function generateSessionToken(): string {
 function safeEqual(a: string, b: string): boolean {
   if (!a || !b || a.length !== b.length) return false;
   return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+}
+
+const HEX_32_RE = /^[0-9a-f]{32}$/i;
+const HEX_128_RE = /^[0-9a-f]{128}$/i;
+
+export function hashPassword(password: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const saltBuf = crypto.randomBytes(16);
+    crypto.scrypt(password, saltBuf, 64, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(`${saltBuf.toString('hex')}:${derivedKey.toString('hex')}`);
+    });
+  });
+}
+
+export function verifyPassword(password: string, stored: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (typeof password !== 'string' || typeof stored !== 'string') {
+      resolve(false);
+      return;
+    }
+    const parts = stored.split(':');
+    if (parts.length !== 2) {
+      resolve(false);
+      return;
+    }
+    const [saltHex, keyHex] = parts;
+    if (!HEX_32_RE.test(saltHex) || !HEX_128_RE.test(keyHex)) {
+      resolve(false);
+      return;
+    }
+    const saltBuf = Buffer.from(saltHex, 'hex');
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    if (saltBuf.length !== 16 || keyBuf.length !== 64) {
+      resolve(false);
+      return;
+    }
+    crypto.scrypt(password, saltBuf, 64, (err, derivedKey) => {
+      if (err || derivedKey.length !== keyBuf.length) {
+        resolve(false);
+        return;
+      }
+      resolve(crypto.timingSafeEqual(keyBuf, derivedKey));
+    });
+  });
 }
 
 function getClientIp(req: IncomingMessage, trustProxy: boolean): string {
@@ -358,6 +427,8 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
   const moderationLimiter = new SlidingWindowLimiter(MODERATION_RATE_LIMIT, MUTATION_WINDOW_MS);
   const createRoomLimiter = new SlidingWindowLimiter(CREATE_ROOM_LIMIT, CREATE_ROOM_WINDOW_MS);
   const joinRoomLimiter = new SlidingWindowLimiter(JOIN_ROOM_LIMIT, JOIN_ROOM_WINDOW_MS);
+  const passwordFailLimiter = new SlidingWindowLimiter(PASSWORD_FAIL_LIMIT, PASSWORD_FAIL_WINDOW_MS);
+  const inFlightPasswordChecks = new Map<string, number>();
 
   const startedAt = Date.now();
 
@@ -621,6 +692,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
     moderationLimiter.prune(now);
     createRoomLimiter.prune(now);
     joinRoomLimiter.prune(now);
+    passwordFailLimiter.prune(now);
   }, cleanupIntervalMs);
   cleanupTimer.unref();
 
@@ -918,6 +990,16 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
 
         const burnOnExit = typeof body.burnOnExit === 'boolean' ? body.burnOnExit : true;
         const typingEnabled = typeof body.typingEnabled === 'boolean' ? body.typingEnabled : true;
+        const isLocked = typeof body.isLocked === 'boolean' ? body.isLocked : false;
+
+        let passwordHash: string | null = null;
+        if (typeof body.password === 'string' && body.password.length > 0) {
+          if (body.password.length > MAX_PASSWORD_LENGTH) {
+            sendJson(req, res, 400, { error: `Password must be ${MAX_PASSWORD_LENGTH} characters or fewer` });
+            return true;
+          }
+          passwordHash = await hashPassword(body.password);
+        }
 
         const token = uniqueRoomToken();
         if (!token) {
@@ -939,6 +1021,8 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           owner_id: participantId,
           burn_on_exit: burnOnExit,
           typing_enabled: typingEnabled,
+          requires_password: Boolean(passwordHash),
+          is_locked: isLocked,
         };
 
         const participant: Participant = {
@@ -952,6 +1036,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
 
         rooms.set(id, {
           room,
+          passwordHash,
           participants: new Map([[participant.id, participant]]),
           revokedSessionTokens: new Set(),
           messages: [],
@@ -994,6 +1079,56 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           return true;
         }
 
+        if (targetStore.room.is_locked) {
+          sendJson(req, res, 403, { error: 'This room is locked by the owner' });
+          return true;
+        }
+
+        if (targetStore.passwordHash) {
+          const pwKey = `${getClientIp(req, trustProxy)}:${token}`;
+          const inFlight = inFlightPasswordChecks.get(pwKey) || 0;
+          // Reserve capacity synchronously before async scrypt so parallel bursts cannot bypass 5/60s
+          if (passwordFailLimiter.activeCount(pwKey) + inFlight >= PASSWORD_FAIL_LIMIT) {
+            sendJson(req, res, 429, { error: 'Too many incorrect password attempts. Please wait a minute.' });
+            return true;
+          }
+          const suppliedPassword = typeof body.password === 'string' ? body.password : '';
+          if (!suppliedPassword) {
+            passwordFailLimiter.allow(pwKey);
+            sendJson(req, res, 401, { error: 'Incorrect room password' });
+            return true;
+          }
+          inFlightPasswordChecks.set(pwKey, inFlight + 1);
+          let passwordOk = false;
+          try {
+            passwordOk = await verifyPassword(suppliedPassword, targetStore.passwordHash);
+          } finally {
+            const next = (inFlightPasswordChecks.get(pwKey) || 1) - 1;
+            if (next <= 0) {
+              inFlightPasswordChecks.delete(pwKey);
+            } else {
+              inFlightPasswordChecks.set(pwKey, next);
+            }
+          }
+          if (!passwordOk) {
+            passwordFailLimiter.allow(pwKey);
+            sendJson(req, res, 401, { error: 'Incorrect room password' });
+            return true;
+          }
+        }
+
+        // Revalidate synchronously after async verifyPassword() to close TOCTOU races
+        if (rooms.get(targetStore.room.id) !== targetStore || isExpired(targetStore.room)) {
+          if (rooms.get(targetStore.room.id) === targetStore) {
+            destroyRoomInternal(targetStore.room.id, true);
+          }
+          sendJson(req, res, 404, { error: 'Room expired or not found' });
+          return true;
+        }
+        if (targetStore.room.is_locked) {
+          sendJson(req, res, 403, { error: 'This room is locked by the owner' });
+          return true;
+        }
         if (targetStore.participants.size >= maxParticipantsPerRoom) {
           sendJson(req, res, 403, { error: 'Room participant limit reached' });
           return true;
@@ -1312,6 +1447,52 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         return true;
       }
 
+      // UPDATE ROOM SETTINGS (owner-only): PATCH /api/rooms/:roomId/settings
+      const settingsMatch = req.method === 'PATCH' ? pathname.match(ROUTE_ROOM_SETTINGS) : null;
+      if (settingsMatch) {
+        const roomId = settingsMatch[1];
+        if (!UUID_RE.test(roomId)) {
+          sendJson(req, res, 404, { error: 'Room not found or expired' });
+          return true;
+        }
+        // Parse and size-limit body BEFORE auth/mutation so no await sits between final checks and write
+        const body = await parseJsonBody(req, maxBodyBytes);
+        const store = rooms.get(roomId);
+        if (!store || isExpired(store.room)) {
+          if (store) destroyRoomInternal(roomId, true);
+          sendJson(req, res, 404, { error: 'Room expired or not found' });
+          return true;
+        }
+        const caller = verifyRoomSession(store, getHeaderToken(req));
+        if (!caller) {
+          sendJson(req, res, 401, { error: 'Valid room session token required' });
+          return true;
+        }
+        if (!moderationLimiter.allow(caller.id)) {
+          sendJson(req, res, 429, { error: 'Too many setting updates. Please wait a moment.' });
+          return true;
+        }
+        if (caller.id !== store.creatorId) {
+          sendJson(req, res, 403, { error: 'Only the room owner can change room settings' });
+          return true;
+        }
+        if (typeof body.isLocked === 'boolean' && body.isLocked !== store.room.is_locked) {
+          store.room.is_locked = body.isLocked;
+          broadcastToRoom(roomId, {
+            type: 'ROOM_SETTINGS',
+            roomId,
+            is_locked: store.room.is_locked,
+          });
+          broadcastToRoom(roomId, {
+            type: 'SYSTEM',
+            roomId,
+            text: store.room.is_locked ? 'Room locked by the owner (invite-only)' : 'Room unlocked by the owner',
+          });
+        }
+        sendJson(req, res, 200, store.room);
+        return true;
+      }
+
       // REMOVE / KICK PARTICIPANT (owner-only): POST /api/rooms/:roomId/participants/:participantId/remove
       const removeMatch = req.method === 'POST' ? pathname.match(ROUTE_ROOM_REMOVE_PARTICIPANT) : null;
       if (removeMatch) {
@@ -1475,6 +1656,8 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
     moderationLimiter.clear();
     createRoomLimiter.clear();
     joinRoomLimiter.clear();
+    passwordFailLimiter.clear();
+    inFlightPasswordChecks.clear();
 
     return new Promise((resolve) => {
       wss.close(() => resolve());
