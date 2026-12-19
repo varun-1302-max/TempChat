@@ -15,6 +15,15 @@ export interface Participant {
   last_seen_at: string;
 }
 
+export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'failed';
+
+export interface ReplyPreview {
+  id: string;
+  nickname: string;
+  content: string;
+  deleted?: boolean;
+}
+
 export interface Message {
   id: string;
   room_id: string;
@@ -23,6 +32,13 @@ export interface Message {
   content: string;
   created_at: string;
   is_system?: boolean;
+  client_id?: string;
+  status?: MessageStatus;
+  edited_at?: string;
+  deleted_at?: string;
+  reply_to_id?: string;
+  reply_to_preview?: ReplyPreview;
+  reactions?: Record<string, string[]>;
 }
 
 export interface ExpirationOption {

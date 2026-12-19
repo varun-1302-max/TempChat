@@ -1,5 +1,12 @@
 import type { Room, Participant, Message, TypingUser } from '../types';
-import { generateRoomToken, generateSessionToken, generateUuid, sanitizeMessage } from './crypto';
+import {
+  generateRoomToken,
+  generateSessionToken,
+  generateUuid,
+  isValidEmojiReaction,
+  sanitizeMessage,
+  sliceGraphemes,
+} from './crypto';
 import { ensureSupabaseClient, getSupabaseClient, getSupabaseConfig } from './supabase';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 
@@ -7,7 +14,10 @@ export type ConnectionStatus = 'connected' | 'reconnecting' | 'disconnected';
 
 export interface RoomSubscriptionCallbacks {
   onMessage: (message: Message) => void;
-  onParticipantsUpdate: (participants: { id: string; nickname: string }[]) => void;
+  onMessageDelivered?: (messageId: string) => void;
+  onMessageUpdated?: (message: Message) => void;
+  onMessageDeleted?: (messageId: string, deletedAt: string) => void;
+  onParticipantsUpdate: (participants: { id: string; nickname: string; online?: boolean }[]) => void;
   onSystemEvent: (text: string) => void;
   onTyping: (typingUsers: TypingUser[]) => void;
   onRoomExpired: () => void;
@@ -113,6 +123,7 @@ const activeLocalTyping = new Map<string, Map<string, TypingUser>>();
 const activeSupabaseChannels = new Map<string, RealtimeChannel>();
 const activeWebSockets = new Map<string, WebSocket>();
 const serverBackedRooms = new Set<string>();
+const roomLastMessageAt = new Map<string, string>();
 
 if (localBroadcastChannel) {
   localBroadcastChannel.onmessage = (event) => {
@@ -124,6 +135,10 @@ if (localBroadcastChannel) {
 
     if (data.type === 'MESSAGE' && data.message) {
       listeners.forEach((cb) => cb.onMessage(data.message));
+    } else if (data.type === 'MESSAGE_UPDATED' && data.message) {
+      listeners.forEach((cb) => cb.onMessageUpdated?.(data.message));
+    } else if (data.type === 'MESSAGE_DELETED' && data.messageId) {
+      listeners.forEach((cb) => cb.onMessageDeleted?.(data.messageId, data.deleted_at || new Date().toISOString()));
     } else if (data.type === 'SYSTEM' && data.text) {
       listeners.forEach((cb) => cb.onSystemEvent(data.text));
     } else if (data.type === 'PARTICIPANTS' && data.participants) {
@@ -528,29 +543,43 @@ export class ChatService {
   }
 
   /**
-   * Load existing messages for a room (optionally since an ISO timestamp for reconnect catch-up)
+   * Load existing messages for a room (supports reconnect ?since= or cursor pagination ?limit=&before=)
    */
-  static async getMessages(roomId: string, sessionToken?: string, since?: string): Promise<Message[]> {
+  static async getMessages(
+    roomId: string,
+    sessionToken?: string,
+    since?: string,
+    options?: { limit?: number; before?: string }
+  ): Promise<Message[]> {
     const supabase = await ensureSupabaseClient();
     if (supabase) {
+      const limit = options?.limit ?? 150;
       let query = supabase
         .from('messages')
         .select('*')
         .eq('room_id', roomId)
-        .order('created_at', { ascending: true })
-        .limit(150);
+        .order('created_at', { ascending: false })
+        .limit(limit);
 
       if (since) {
         query = query.gte('created_at', since);
       }
+      if (options?.before) {
+        query = query.lt('created_at', options.before);
+      }
 
       const { data, error } = await query;
       if (error || !data) return [];
-      return data as Message[];
+      // Reverse DESC page back to chronological ASC order
+      return (data as Message[]).reverse();
     }
 
     const token = sessionToken || readStoredSession(roomId)?.session_token;
-    const qs = since ? `?since=${encodeURIComponent(since)}` : '';
+    const params = new URLSearchParams();
+    if (since) params.set('since', since);
+    if (options?.limit) params.set('limit', String(options.limit));
+    if (options?.before) params.set('before', options.before);
+    const qs = params.toString() ? `?${params.toString()}` : '';
     const serverRes = await fetchServer<Message[]>(
       `/api/rooms/${encodeURIComponent(roomId)}/messages${qs}`,
       undefined,
@@ -559,6 +588,11 @@ export class ChatService {
 
     if (serverRes.reachable) {
       if (serverRes.ok && Array.isArray(serverRes.data)) {
+        if (serverRes.data.length > 0) {
+          const newest = serverRes.data[serverRes.data.length - 1].created_at;
+          const prev = roomLastMessageAt.get(roomId);
+          if (!prev || newest > prev) roomLastMessageAt.set(roomId, newest);
+        }
         return serverRes.data;
       }
       if (serverRes.status === 404 || serverRes.status === 401) {
@@ -584,7 +618,9 @@ export class ChatService {
   static async sendMessage(
     room: Room,
     participant: Participant,
-    content: string
+    content: string,
+    clientId?: string,
+    replyToId?: string
   ): Promise<Message> {
     const cleanContent = sanitizeMessage(content);
     if (!cleanContent) {
@@ -639,6 +675,8 @@ export class ChatService {
         body: JSON.stringify({
           participantId: participant.id,
           content: cleanContent,
+          ...(clientId ? { clientId } : {}),
+          ...(replyToId ? { replyToId } : {}),
         }),
       },
       participant.session_token
@@ -648,6 +686,10 @@ export class ChatService {
       if (!serverRes.ok || !serverRes.data?.id) {
         throw new Error(serverRes.error || 'Failed to send message');
       }
+      const prev = roomLastMessageAt.get(room.id);
+      if (!prev || serverRes.data.created_at > prev) {
+        roomLastMessageAt.set(room.id, serverRes.data.created_at);
+      }
       return serverRes.data;
     }
 
@@ -656,6 +698,8 @@ export class ChatService {
     }
 
     // 3. OFFLINE / NODE TEST FALLBACK
+    const messages = getLocalData<Message>(LOCAL_MESSAGES_KEY);
+    const replyTarget = replyToId ? messages.find((m) => m.room_id === room.id && m.id === replyToId) : undefined;
     const newMsg: Message = {
       id: generateUuid(),
       room_id: room.id,
@@ -663,9 +707,21 @@ export class ChatService {
       nickname: participant.nickname,
       content: cleanContent,
       created_at: now.toISOString(),
+      status: 'sent',
+      ...(clientId ? { client_id: clientId } : {}),
+      ...(replyTarget
+        ? {
+            reply_to_id: replyTarget.id,
+            reply_to_preview: {
+              id: replyTarget.id,
+              nickname: replyTarget.nickname,
+              content: replyTarget.deleted_at ? 'This message was deleted' : sliceGraphemes(replyTarget.content, 60),
+              ...(replyTarget.deleted_at ? { deleted: true } : {}),
+            },
+          }
+        : {}),
     };
 
-    const messages = getLocalData<Message>(LOCAL_MESSAGES_KEY);
     messages.push(newMsg);
     setLocalData(LOCAL_MESSAGES_KEY, messages);
 
@@ -867,11 +923,13 @@ export class ChatService {
 
     const syncMissedMessages = async () => {
       try {
-        const missed = await ChatService.getMessages(room.id, participant.session_token, lastMessageAt);
+        const cursor = lastMessageAt || roomLastMessageAt.get(room.id);
+        const missed = await ChatService.getMessages(room.id, participant.session_token, cursor);
         if (disposed) return;
         for (const msg of missed) {
           if (!lastMessageAt || msg.created_at > lastMessageAt) {
             lastMessageAt = msg.created_at;
+            roomLastMessageAt.set(room.id, msg.created_at);
           }
           callbacks.onMessage(msg);
         }
@@ -926,8 +984,18 @@ export class ChatService {
               const msg = data.message as Message;
               if (!lastMessageAt || msg.created_at > lastMessageAt) {
                 lastMessageAt = msg.created_at;
+                roomLastMessageAt.set(room.id, msg.created_at);
               }
               callbacks.onMessage(msg);
+              if (msg.participant_id && msg.participant_id !== participant.id && socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({ type: 'DELIVERED', messageId: msg.id }));
+              }
+            } else if (data.type === 'MESSAGE_DELIVERED' && data.messageId) {
+              callbacks.onMessageDelivered?.(data.messageId);
+            } else if (data.type === 'MESSAGE_UPDATED' && data.message) {
+              callbacks.onMessageUpdated?.(data.message as Message);
+            } else if (data.type === 'MESSAGE_DELETED' && data.messageId) {
+              callbacks.onMessageDeleted?.(data.messageId, data.deleted_at || new Date().toISOString());
             } else if (data.type === 'SYSTEM' && data.text) {
               callbacks.onSystemEvent(data.text);
             } else if (data.type === 'PARTICIPANTS' && data.participants) {
@@ -979,6 +1047,29 @@ export class ChatService {
       connectWebSocket();
     }
 
+    const handleOnline = () => {
+      if (!isServerRoom || disposed || expiredFired) return;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        reconnectAttempts = 0;
+        callbacks.onConnectionStatus?.('reconnecting');
+        connectWebSocket();
+      }
+    };
+
+    const handleOffline = () => {
+      if (!isServerRoom || disposed || expiredFired) return;
+      callbacks.onConnectionStatus?.('reconnecting');
+    };
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', handleOnline);
+      window.addEventListener('offline', handleOffline);
+    }
+
     // 3. LOCAL BROADCAST CHANNEL (Offline / Node test fallback only)
     let roomSubs: Set<RoomSubscriptionCallbacks> | null = null;
     if (!isServerRoom) {
@@ -1006,6 +1097,10 @@ export class ChatService {
     return () => {
       disposed = true;
       clearInterval(expiryInterval);
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('online', handleOnline);
+        window.removeEventListener('offline', handleOffline);
+      }
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -1089,6 +1184,163 @@ export class ChatService {
     if (listeners) {
       listeners.forEach((cb) => cb.onTyping(typingArray));
     }
+  }
+
+  /**
+   * Edit an existing message sent by the current participant
+   */
+  static async editMessage(
+    room: Room,
+    participant: Participant,
+    messageId: string,
+    newContent: string
+  ): Promise<Message> {
+    const cleanContent = sanitizeMessage(newContent);
+    if (!cleanContent) throw new Error('Message cannot be empty');
+    if (cleanContent.length > 2000) throw new Error('Message exceeds 2000 characters limit');
+
+    const serverRes = await fetchServer<Message>(
+      `/api/rooms/${encodeURIComponent(room.id)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          participantId: participant.id,
+          content: cleanContent,
+        }),
+      },
+      participant.session_token
+    );
+
+    if (serverRes.reachable) {
+      if (!serverRes.ok || !serverRes.data?.id) {
+        throw new Error(serverRes.error || 'Failed to edit message');
+      }
+      return serverRes.data;
+    }
+
+    if (serverBackedRooms.has(room.id)) {
+      throw new Error('Unable to reach server.');
+    }
+
+    const messages = getLocalData<Message>(LOCAL_MESSAGES_KEY);
+    const msg = messages.find((m) => m.room_id === room.id && m.id === messageId);
+    if (!msg) throw new Error('Message not found');
+    if (msg.participant_id !== participant.id) throw new Error('You can only edit your own messages');
+    if (msg.deleted_at) throw new Error('Cannot edit a deleted message');
+
+    msg.content = cleanContent;
+    msg.edited_at = new Date().toISOString();
+    setLocalData(LOCAL_MESSAGES_KEY, messages);
+
+    if (localBroadcastChannel) {
+      localBroadcastChannel.postMessage({ roomId: room.id, type: 'MESSAGE_UPDATED', message: msg });
+    }
+    return msg;
+  }
+
+  /**
+   * Soft-delete (tombstone) a message sent by the current participant
+   */
+  static async deleteMessage(
+    room: Room,
+    participant: Participant,
+    messageId: string
+  ): Promise<{ messageId: string; deleted_at: string }> {
+    const serverRes = await fetchServer<{ success: boolean; messageId: string; deleted_at: string }>(
+      `/api/rooms/${encodeURIComponent(room.id)}/messages/${encodeURIComponent(messageId)}`,
+      { method: 'DELETE' },
+      participant.session_token
+    );
+
+    if (serverRes.reachable) {
+      if (!serverRes.ok || !serverRes.data?.messageId) {
+        throw new Error(serverRes.error || 'Failed to delete message');
+      }
+      return { messageId: serverRes.data.messageId, deleted_at: serverRes.data.deleted_at };
+    }
+
+    if (serverBackedRooms.has(room.id)) {
+      throw new Error('Unable to reach server.');
+    }
+
+    const messages = getLocalData<Message>(LOCAL_MESSAGES_KEY);
+    const msg = messages.find((m) => m.room_id === room.id && m.id === messageId);
+    if (!msg) throw new Error('Message not found');
+    if (msg.participant_id !== participant.id) throw new Error('You can only delete your own messages');
+
+    msg.content = '';
+    msg.deleted_at = new Date().toISOString();
+    delete msg.reactions;
+    setLocalData(LOCAL_MESSAGES_KEY, messages);
+
+    if (localBroadcastChannel) {
+      localBroadcastChannel.postMessage({
+        roomId: room.id,
+        type: 'MESSAGE_DELETED',
+        messageId: msg.id,
+        deleted_at: msg.deleted_at,
+      });
+    }
+    return { messageId: msg.id, deleted_at: msg.deleted_at };
+  }
+
+  /**
+   * Toggle any valid Unicode emoji reaction on a message
+   */
+  static async toggleReaction(
+    room: Room,
+    participant: Participant,
+    messageId: string,
+    emoji: string
+  ): Promise<Message> {
+    if (!isValidEmojiReaction(emoji)) {
+      throw new Error('Invalid Unicode emoji reaction');
+    }
+    const cleanEmoji = emoji.trim();
+
+    const serverRes = await fetchServer<Message>(
+      `/api/rooms/${encodeURIComponent(room.id)}/messages/${encodeURIComponent(messageId)}/reactions`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          participantId: participant.id,
+          emoji: cleanEmoji,
+        }),
+      },
+      participant.session_token
+    );
+
+    if (serverRes.reachable) {
+      if (!serverRes.ok || !serverRes.data?.id) {
+        throw new Error(serverRes.error || 'Failed to update reaction');
+      }
+      return serverRes.data;
+    }
+
+    if (serverBackedRooms.has(room.id)) {
+      throw new Error('Unable to reach server.');
+    }
+
+    const messages = getLocalData<Message>(LOCAL_MESSAGES_KEY);
+    const msg = messages.find((m) => m.room_id === room.id && m.id === messageId);
+    if (!msg || msg.deleted_at) throw new Error('Message not found or deleted');
+
+    const reactions: Record<string, string[]> = { ...(msg.reactions || {}) };
+    const existing = reactions[cleanEmoji] || [];
+    if (existing.includes(participant.id)) {
+      const next = existing.filter((id) => id !== participant.id);
+      if (next.length === 0) delete reactions[cleanEmoji];
+      else reactions[cleanEmoji] = next;
+    } else {
+      reactions[cleanEmoji] = [...existing, participant.id];
+    }
+    msg.reactions = Object.keys(reactions).length > 0 ? reactions : undefined;
+    setLocalData(LOCAL_MESSAGES_KEY, messages);
+
+    if (localBroadcastChannel) {
+      localBroadcastChannel.postMessage({ roomId: room.id, type: 'MESSAGE_UPDATED', message: msg });
+    }
+    return msg;
   }
 
   /**

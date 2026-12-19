@@ -254,14 +254,14 @@ async function verify() {
     const wsAlice = await connectAuthedWs(room.id, alice.id, alice.session_token);
     let wsBob = await connectAuthedWs(room.id, bob.id, bob.session_token);
 
-    // Typing merge check (Alice + Bob typing simultaneously; Alice stops -> Bob remains)
-    const typingStates: any[] = [];
-    const aliceTypingPromise = new Promise<void>((resolve) => {
-      wsAlice.on('message', (raw) => {
+    // Typing merge check (Alice + Bob typing simultaneously; Alice stops -> Bob remains on Bob's view, no echo to sender)
+    const bobTypingStates: any[] = [];
+    const bobTypingPromise = new Promise<void>((resolve) => {
+      wsBob.on('message', (raw) => {
         const d = JSON.parse(raw.toString());
         if (d.type === 'TYPING') {
-          typingStates.push(d.typingUsers);
-          if (typingStates.length >= 3) resolve();
+          bobTypingStates.push(d.typingUsers);
+          if (bobTypingStates.length >= 2) resolve();
         }
       });
     });
@@ -271,22 +271,35 @@ async function verify() {
     wsBob.send(JSON.stringify({ type: 'TYPING', isTyping: true }));
     await new Promise((r) => setTimeout(r, 30));
     wsAlice.send(JSON.stringify({ type: 'TYPING', isTyping: false }));
-    await Promise.race([aliceTypingPromise, new Promise((r) => setTimeout(r, 500))]);
-    const lastTyping = typingStates[typingStates.length - 1] || [];
+    await Promise.race([bobTypingPromise, new Promise((r) => setTimeout(r, 500))]);
+    const lastTyping = bobTypingStates[bobTypingStates.length - 1] || [];
     assert(
       lastTyping.length === 1 && lastTyping[0].participantId === bob.id,
       'Typing stop does not clobber another typing participant'
     );
 
-    // Measure REST -> WS delivery latency
+    // Measure REST -> WS delivery latency & DELIVERED ack
     const receivedLatencies: number[] = [];
     let bobMsgCount = 0;
+    let aliceGotDelivered = false;
+    const deliveredPromise = new Promise<void>((resolve) => {
+      wsAlice.on('message', (raw) => {
+        const d = JSON.parse(raw.toString());
+        if (d.type === 'MESSAGE_DELIVERED') {
+          aliceGotDelivered = true;
+          resolve();
+        }
+      });
+    });
     const msgPromise = new Promise<void>((resolve) => {
       wsBob.on('message', (raw) => {
         const d = JSON.parse(raw.toString());
         if (d.type === 'MESSAGE') {
           bobMsgCount++;
-          if (d.message?.content === 'Latency ping') resolve();
+          if (d.message?.content === 'Latency ping') {
+            wsBob.send(JSON.stringify({ type: 'DELIVERED', messageId: d.message.id }));
+            resolve();
+          }
         }
       });
     });
@@ -302,12 +315,16 @@ async function verify() {
         participantId: alice.id,
         nickname: 'ShouldBeIgnored',
         content: 'Latency ping',
+        clientId: 'cli-test-1',
       }),
     });
     const sentMsg = await postRes.json();
     await msgPromise;
     receivedLatencies.push(performance.now() - sendStart);
+    await Promise.race([deliveredPromise, new Promise((r) => setTimeout(r, 500))]);
     assert(postRes.status === 201 && bobMsgCount === 1, 'Bob received Alice message via WS');
+    assert(sentMsg.client_id === 'cli-test-1', 'Server echoes client_id for optimistic reconciliation');
+    assert(aliceGotDelivered, 'Alice received real DELIVERED ack from Bob via WS');
     assert(sentMsg.nickname === 'Alice', 'Server enforces stored nickname (prevents spoofing)');
     console.log(`  ℹ️  Measured REST->WS delivery latency: ${receivedLatencies[0].toFixed(2)} ms`);
 
@@ -317,11 +334,16 @@ async function verify() {
     wsBob.close(1000, 'Simulated drop');
     await new Promise((r) => setTimeout(r, 100));
 
-    await fetch(`${BASE_URL}/api/rooms/${room.id}/messages`, {
+    const missedMsgRes = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Session-Token': alice.session_token },
-      body: JSON.stringify({ participantId: alice.id, content: 'Missed while offline' }),
+      body: JSON.stringify({ participantId: alice.id, content: 'Missed while offline', replyToId: sentMsg.id }),
     });
+    const missedMsg = await missedMsgRes.json();
+    assert(
+      missedMsg.reply_to_id === sentMsg.id && missedMsg.reply_to_preview?.content === 'Latency ping',
+      'Server reply includes reply_to_preview'
+    );
 
     wsBob = await connectAuthedWs(room.id, bob.id, bob.session_token);
     const missedRes = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages?since=${encodeURIComponent(sinceIso)}`, {
@@ -332,6 +354,72 @@ async function verify() {
       Array.isArray(missed) && missed.some((m: any) => m.content === 'Missed while offline'),
       'Missed message recovered via ?since= catch-up after reconnect'
     );
+
+    // 5b. Phase 2: Reactions (Full Unicode), Edit/Delete Ownership & Pagination
+    console.log('\n5b. Phase 2 Reactions, Edit/Delete Auth & Pagination...');
+    const badEmoji = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages/${sentMsg.id}/reactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': bob.session_token },
+      body: JSON.stringify({ participantId: bob.id, emoji: '<img onerror=1>' }),
+    });
+    assert(badEmoji.status === 400, 'HTML payload rejected as emoji reaction (400)');
+
+    const multiEmoji = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages/${sentMsg.id}/reactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': bob.session_token },
+      body: JSON.stringify({ participantId: bob.id, emoji: '😀😀' }),
+    });
+    assert(multiEmoji.status === 400, 'Multi-emoji payload rejected as single reaction (400)');
+
+    const zwjReact = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages/${sentMsg.id}/reactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': bob.session_token },
+      body: JSON.stringify({ participantId: bob.id, emoji: '👨‍👩‍👧‍👦' }),
+    });
+    const zwjData = await zwjReact.json();
+    assert(zwjReact.status === 200 && zwjData.reactions?.['👨‍👩‍👧‍👦']?.includes(bob.id), 'Full Unicode ZWJ reaction accepted');
+
+    const flagReact = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages/${sentMsg.id}/reactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': alice.session_token },
+      body: JSON.stringify({ participantId: alice.id, emoji: '🇮🇳' }),
+    });
+    const flagData = await flagReact.json();
+    assert(flagReact.status === 200 && flagData.reactions?.['🇮🇳']?.includes(alice.id), 'Regional flag reaction accepted');
+
+    const crossEdit = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages/${sentMsg.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': bob.session_token },
+      body: JSON.stringify({ participantId: bob.id, content: 'Hacked' }),
+    });
+    assert(crossEdit.status === 403, 'Editing another participant message rejected with 403');
+
+    const ownEdit = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages/${missedMsg.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': alice.session_token },
+      body: JSON.stringify({ participantId: alice.id, content: 'Edited offline message' }),
+    });
+    const ownEditData = await ownEdit.json();
+    assert(ownEdit.status === 200 && ownEditData.content === 'Edited offline message' && Boolean(ownEditData.edited_at), 'Author can edit own message');
+
+    const crossDel = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages/${sentMsg.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Session-Token': bob.session_token },
+    });
+    assert(crossDel.status === 403, 'Deleting another participant message rejected with 403');
+
+    const ownDel = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages/${missedMsg.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Session-Token': alice.session_token },
+    });
+    const ownDelData = await ownDel.json();
+    assert(ownDel.status === 200 && Boolean(ownDelData.deleted_at), 'Author can soft-delete own message');
+
+    const pagedRes = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages?limit=1`, {
+      headers: { 'X-Session-Token': bob.session_token },
+    });
+    const paged = await pagedRes.json();
+    assert(Array.isArray(paged) && paged.length === 1, 'Cursor pagination ?limit=1 returns 1 latest message');
 
     // 6. Server-side Rate Limiting (5 messages / 3s)
     console.log('\n6. Server-Side Rate Limiting...');

@@ -56,7 +56,7 @@ class NodeBroadcastChannel {
 async function runTests() {
   // Dynamically import chatService after globals are ready
   const { ChatService } = await import('../src/services/chatService.ts');
-  const { generateRoomToken, formatTimeRemaining, sanitizeMessage } = await import('../src/services/crypto.ts');
+  const { generateRoomToken, formatTimeRemaining, sanitizeMessage, isValidEmojiReaction, sliceGraphemes } = await import('../src/services/crypto.ts');
   const { generateQrSvgUri } = await import('../src/services/qr.ts');
 
   console.log('==============================================');
@@ -177,6 +177,32 @@ async function runTests() {
   // --- Room History ---
   const history = await ChatService.getMessages(room.id);
   assert(history.length === 2, `Room message history contains ${history.length} messages`);
+
+  // --- Phase 2: Full Unicode Emoji, Reply, Edit, Reaction & Delete ---
+  console.log('\n--- Testing Phase 2 Messaging Features (Local Engine) ---');
+  assert(isValidEmojiReaction('👍'), 'Accepts standard emoji reaction');
+  assert(isValidEmojiReaction('👋🏽'), 'Accepts skin-tone emoji reaction');
+  assert(isValidEmojiReaction('🇮🇳'), 'Accepts regional flag emoji reaction');
+  assert(isValidEmojiReaction('👨‍👩‍👧‍👦'), 'Accepts ZWJ compound family emoji reaction');
+  assert(!isValidEmojiReaction('<script>alert(1)</script>'), 'Rejects HTML/script as emoji');
+  assert(!isValidEmojiReaction('hello'), 'Rejects plain text as emoji');
+  assert(!isValidEmojiReaction('😀😀'), 'Rejects multiple emojis as single reaction');
+  assert(sliceGraphemes('👋🏽🇮🇳👨‍👩‍👧‍👦', 2) === '👋🏽🇮🇳…', 'Grapheme truncation keeps compound emojis intact');
+
+  currentTabSessionStorage = bobSessionStorage;
+  const replyMsg = await ChatService.sendMessage(room, bob, 'Replying with emoji 👨‍👩‍👧‍👦', undefined, msg1.id);
+  assert(replyMsg.reply_to_id === msg1.id && Boolean(replyMsg.reply_to_preview?.content.includes('Hello Bob')), 'Local reply stores preview');
+
+  const reacted = await ChatService.toggleReaction(room, bob, msg1.id, '👋🏽');
+  assert(Boolean(reacted.reactions?.['👋🏽']?.includes(bob.id)), 'Local Unicode skin-tone reaction added');
+  const unReacted = await ChatService.toggleReaction(room, bob, msg1.id, '👋🏽');
+  assert(!unReacted.reactions?.['👋🏽'], 'Local Unicode reaction toggles off');
+
+  const edited = await ChatService.editMessage(room, bob, replyMsg.id, 'Edited reply text');
+  assert(edited.content === 'Edited reply text' && Boolean(edited.edited_at), 'Local message edit updates content & edited_at');
+
+  const deleted = await ChatService.deleteMessage(room, bob, replyMsg.id);
+  assert(deleted.messageId === replyMsg.id && Boolean(deleted.deleted_at), 'Local message delete creates tombstone');
 
   // --- Rate Limiting Test ---
   console.log('\n--- Testing Rate Limiting & Security ---');

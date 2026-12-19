@@ -1,27 +1,55 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, lazy, Suspense } from 'react';
+import type { Message } from '../types';
+import { sliceGraphemes } from '../services/crypto';
+
+const EmojiPicker = lazy(() =>
+  import('./EmojiPicker').then((m) => ({ default: m.EmojiPicker }))
+);
 
 interface MessageInputProps {
   onSendMessage: (content: string) => Promise<void>;
+  onSaveEdit?: (messageId: string, content: string) => Promise<void>;
   onTypingChange: (isTyping: boolean) => void;
+  replyingTo?: Message | null;
+  onCancelReply?: () => void;
+  editingMessage?: Message | null;
+  onCancelEdit?: () => void;
   disabled?: boolean;
 }
 
-const COMMON_EMOJIS = ['👋', '😊', '❤️', '👍', '🔥', '🎉', '😂', '✨'];
-
 export const MessageInput: React.FC<MessageInputProps> = React.memo(({
   onSendMessage,
+  onSaveEdit,
   onTypingChange,
+  replyingTo = null,
+  onCancelReply,
+  editingMessage = null,
+  onCancelEdit,
   disabled = false,
 }) => {
-  const [content, setContent] = useState('');
+  const [content, setContent] = useState(() => editingMessage?.content || '');
   const [isSending, setIsSending] = useState(false);
-  const [rateLimitError, setRateLimitError] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const typingTimeoutRef = useRef<number | null>(null);
   const lastTypingEmitRef = useRef<number>(0);
 
-  // Cleanup typing timeout on unmount
+  // Focus composer when entering edit mode or starting a reply
+  useEffect(() => {
+    if (editingMessage || replyingTo) {
+      inputRef.current?.focus();
+    }
+  }, [editingMessage, replyingTo]);
+
+  // Auto-grow textarea up to ~120px
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+  }, [content]);
+
   useEffect(() => {
     return () => {
       if (typingTimeoutRef.current) {
@@ -33,11 +61,12 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
     };
   }, [onTypingChange]);
 
-  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setContent(e.target.value);
-    setRateLimitError(null);
+    setErrorMsg(null);
 
-    // Throttle typing notifications to at most once every 1200ms
+    if (editingMessage) return;
+
     const now = Date.now();
     if (now - lastTypingEmitRef.current >= 1200) {
       lastTypingEmitRef.current = now;
@@ -67,96 +96,153 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
 
     try {
       setIsSending(true);
-      await onSendMessage(trimmed);
-      setContent('');
+      if (editingMessage && onSaveEdit) {
+        await onSaveEdit(editingMessage.id, trimmed);
+        setContent('');
+        onCancelEdit?.();
+      } else {
+        await onSendMessage(trimmed);
+        setContent('');
+      }
     } catch (err: any) {
-      setRateLimitError(err.message || 'Failed to send message');
+      setErrorMsg(err.message || 'Failed to send message');
     } finally {
       setIsSending(false);
       inputRef.current?.focus();
     }
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      handleSend();
+      void handleSend();
+    } else if (e.key === 'Escape') {
+      if (editingMessage) {
+        setContent('');
+        onCancelEdit?.();
+      } else if (replyingTo) {
+        onCancelReply?.();
+      }
     }
   };
 
+  // Insert Unicode emoji at current cursor/selection position
   const insertEmoji = (emoji: string) => {
-    setContent(prev => prev + emoji);
-    setShowEmojiPicker(false);
-    inputRef.current?.focus();
+    const el = inputRef.current;
+    if (!el) {
+      setContent((prev) => prev + emoji);
+      return;
+    }
+    const start = el.selectionStart ?? content.length;
+    const end = el.selectionEnd ?? content.length;
+    const next = content.slice(0, start) + emoji + content.slice(end);
+    setContent(next);
+    requestAnimationFrame(() => {
+      const cursor = start + emoji.length;
+      el.focus();
+      el.setSelectionRange(cursor, cursor);
+    });
   };
 
   const hasText = content.trim().length > 0;
 
   return (
-    <div className="p-3 bg-surface border-t border-outline-variant/50 flex flex-col z-20 flex-shrink-0 relative">
-      {/* Rate limit warning */}
-      {rateLimitError && (
+    <div className="p-2.5 sm:p-3 bg-surface border-t border-outline-variant/50 flex flex-col z-20 flex-shrink-0 relative">
+      {/* Error warning */}
+      {errorMsg && (
         <div className="mb-2 px-3 py-1.5 rounded-xl bg-error-container text-on-error-container text-xs font-medium flex items-center gap-1.5 animate-fade-in shadow-xs">
           <span className="material-symbols-outlined text-[16px]">error</span>
-          <span>{rateLimitError}</span>
+          <span>{errorMsg}</span>
         </div>
       )}
 
-      {/* Emoji picker popup */}
+      {/* Reply / Edit Banner */}
+      {(replyingTo || editingMessage) && (
+        <div className="mb-2 px-3 py-1.5 rounded-xl bg-surface-container border-l-2 border-primary flex items-center justify-between gap-2 text-xs animate-fade-in">
+          <div className="min-w-0 flex-1">
+            <span className="font-semibold text-primary block">
+              {editingMessage ? 'Editing message' : `Replying to ${replyingTo?.nickname}`}
+            </span>
+            <span className="font-emoji text-on-surface-variant truncate block">
+              {sliceGraphemes((editingMessage || replyingTo)?.content || '', 60)}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (editingMessage) {
+                setContent('');
+                onCancelEdit?.();
+              } else {
+                onCancelReply?.();
+              }
+            }}
+            aria-label={editingMessage ? 'Cancel edit' : 'Cancel reply'}
+            className="w-6 h-6 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container-high flex-shrink-0"
+          >
+            <span className="material-symbols-outlined text-[16px]">close</span>
+          </button>
+        </div>
+      )}
+
+      {/* Full searchable Unicode Emoji Picker (lazy-loaded) */}
       {showEmojiPicker && (
-        <div className="absolute bottom-16 left-3 bg-surface border border-outline-variant/60 rounded-2xl p-1.5 shadow-lg flex items-center gap-1 z-30 animate-pop-in">
-          {COMMON_EMOJIS.map(emoji => (
-            <button
-              key={emoji}
-              type="button"
-              onClick={() => insertEmoji(emoji)}
-              className="w-8 h-8 rounded-full hover:bg-surface-container flex items-center justify-center text-lg transition-transform hover:scale-110 active:scale-95"
-            >
-              {emoji}
-            </button>
-          ))}
+        <div className="absolute bottom-16 left-2 sm:left-3 z-40">
+          <Suspense
+            fallback={
+              <div className="w-64 h-40 rounded-2xl bg-surface border border-outline-variant/60 shadow-xl flex items-center justify-center text-xs text-on-surface-variant">
+                Loading emojis…
+              </div>
+            }
+          >
+            <EmojiPicker
+              onSelect={insertEmoji}
+              onClose={() => setShowEmojiPicker(false)}
+            />
+          </Suspense>
         </div>
       )}
 
-      {/* Main Composer Bar (WhatsApp / Instagram style) */}
+      {/* Main Composer Bar */}
       <form
-        className="flex items-center gap-2 max-w-4xl mx-auto w-full"
+        className="flex items-end gap-2 max-w-4xl mx-auto w-full"
         onSubmit={(e) => {
           e.preventDefault();
-          handleSend();
+          void handleSend();
         }}
       >
-        {/* Emoji Button */}
+        {/* Emoji Picker Button */}
         <button
           type="button"
-          onClick={() => setShowEmojiPicker(prev => !prev)}
+          onClick={() => setShowEmojiPicker((prev) => !prev)}
           className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors flex-shrink-0"
           title="Insert Emoji"
+          aria-label="Insert Emoji"
         >
           <span className="material-symbols-outlined text-[22px]">sentiment_satisfied</span>
         </button>
 
-        {/* Rounded Input Pill */}
-        <div className="flex-1 bg-[#f0f2f5] dark:bg-[#262626] rounded-full px-4 py-2 flex items-center focus-within:ring-2 focus-within:ring-primary/40 transition-all">
-          <input
+        {/* Rounded Auto-Growing Textarea Pill */}
+        <div className="flex-1 bg-[#f0f2f5] dark:bg-[#262626] rounded-3xl px-4 py-2 flex items-center focus-within:ring-2 focus-within:ring-primary/40 transition-all">
+          <textarea
             ref={inputRef}
-            type="text"
+            rows={1}
             value={content}
             onChange={handleInputChange}
             onKeyDown={handleKeyDown}
             disabled={disabled || isSending}
             autoComplete="off"
-            placeholder="Message..."
+            placeholder={editingMessage ? 'Edit message…' : 'Message…'}
             maxLength={2000}
-            className="w-full bg-transparent border-none outline-none text-sm sm:text-[15px] text-on-surface placeholder:text-on-surface-variant/60"
+            className="font-emoji w-full bg-transparent border-none outline-none text-sm sm:text-[15px] leading-snug text-on-surface placeholder:text-on-surface-variant/60 resize-none max-h-[120px] overflow-y-auto"
           />
         </div>
 
-        {/* Circular Send Button (Activates with blue when text is present) */}
+        {/* Circular Send / Save Button */}
         <button
           type="submit"
           disabled={!hasText || isSending || disabled}
-          aria-label="Send Message"
+          aria-label={editingMessage ? 'Save edit' : 'Send Message'}
           className={`w-9 h-9 rounded-full flex items-center justify-center transition-all flex-shrink-0 ${
             hasText
               ? 'bg-primary text-white hover:bg-[#0073e6] shadow-xs active:scale-95 cursor-pointer'
@@ -170,7 +256,7 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
               className="material-symbols-outlined text-[20px]"
               style={hasText ? { fontVariationSettings: "'FILL' 1" } : undefined}
             >
-              send
+              {editingMessage ? 'check' : 'send'}
             </span>
           )}
         </button>

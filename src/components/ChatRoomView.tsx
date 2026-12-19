@@ -3,12 +3,14 @@ import type { Room, Participant, Message, TypingUser } from '../types';
 import { MessageList } from './MessageList';
 import { MessageInput } from './MessageInput';
 import { ChatService, type ConnectionStatus } from '../services/chatService';
-import { formatTimeRemaining } from '../services/crypto';
+import { formatTimeRemaining, generateUuid } from '../services/crypto';
 import { sounds } from '../services/sound';
 
 const ShareModal = lazy(() =>
   import('./ShareModal').then((m) => ({ default: m.ShareModal }))
 );
+
+const PAGE_SIZE = 50;
 
 interface ChatRoomViewProps {
   room: Room;
@@ -77,7 +79,7 @@ const RoomTimer: React.FC<RoomTimerProps> = React.memo(({ expiresAt, createdAt, 
   return (
     <div
       title="Time until messages and room are deleted"
-      className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
+      className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
         state.isUrgent
           ? 'bg-rose-50 text-rose-600 dark:bg-rose-950/40 dark:text-rose-400 border border-rose-300 dark:border-rose-800 animate-pulse'
           : 'bg-surface-container text-on-surface-variant'
@@ -90,17 +92,51 @@ const RoomTimer: React.FC<RoomTimerProps> = React.memo(({ expiresAt, createdAt, 
 });
 
 function mergeSortedMessages(existing: Message[], incoming: Message[]): Message[] {
-  const map = new Map<string, Message>();
-  for (const m of existing) map.set(m.id, m);
+  const byId = new Map<string, Message>();
+  const clientToId = new Map<string, string>();
+  for (const m of existing) {
+    byId.set(m.id, m);
+    if (m.client_id) clientToId.set(m.client_id, m.id);
+  }
+
   let changed = false;
   for (const m of incoming) {
-    if (!map.has(m.id)) {
-      map.set(m.id, m);
+    const existingTempId = m.client_id ? clientToId.get(m.client_id) : undefined;
+    if (existingTempId && existingTempId !== m.id) {
+      const prev = byId.get(existingTempId);
+      byId.delete(existingTempId);
+      byId.set(m.id, {
+        ...m,
+        status: prev?.status === 'delivered' ? 'delivered' : m.status || 'sent',
+      });
+      clientToId.set(m.client_id!, m.id);
+      changed = true;
+      continue;
+    }
+
+    const prev = byId.get(m.id);
+    if (!prev) {
+      byId.set(m.id, m);
+      if (m.client_id) clientToId.set(m.client_id, m.id);
+      changed = true;
+    } else if (
+      m.edited_at !== prev.edited_at ||
+      m.deleted_at !== prev.deleted_at ||
+      m.content !== prev.content ||
+      JSON.stringify(m.reactions) !== JSON.stringify(prev.reactions) ||
+      (m.status === 'delivered' && prev.status !== 'delivered')
+    ) {
+      byId.set(m.id, {
+        ...prev,
+        ...m,
+        status: prev.status === 'delivered' ? 'delivered' : m.status || prev.status,
+      });
       changed = true;
     }
   }
+
   if (!changed) return existing;
-  return Array.from(map.values()).sort(
+  return Array.from(byId.values()).sort(
     (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)
   );
 }
@@ -113,12 +149,23 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
   onRoomDeleted,
 }) => {
   const [messages, setMessages] = useState<Message[]>([]);
-  const [participants, setParticipants] = useState<{ id: string; nickname: string }[]>([]);
+  const [participants, setParticipants] = useState<{ id: string; nickname: string; online?: boolean }[]>([]);
   const [typingUsers, setTypingUsers] = useState<TypingUser[]>([]);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connected');
+  const [reconnectNonce, setReconnectNonce] = useState(0);
+  const [isLoadingHistory, setIsLoadingHistory] = useState(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [isExpired, setIsExpired] = useState(() => Date.parse(room.expires_at) <= Date.now());
+
   const [showShareModal, setShowShareModal] = useState(false);
   const [showPurgeModal, setShowPurgeModal] = useState(false);
+  const [showPresencePopover, setShowPresencePopover] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [replyingTo, setReplyingTo] = useState<Message | null>(null);
+  const [editingMessage, setEditingMessage] = useState<Message | null>(null);
   const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
   const hasExpiredRef = useRef(false);
 
@@ -126,7 +173,7 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
     setSnackbarMessage(msg);
     setTimeout(() => {
       setSnackbarMessage((prev) => (prev === msg ? null : prev));
-    }, 2800);
+    }, 2600);
   }, []);
 
   const triggerExpired = useCallback(() => {
@@ -136,7 +183,6 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
     onRoomExpired();
   }, [onRoomExpired]);
 
-  // Clean up stale typing indicators without recreating interval on every keystroke
   const hasTypingUsers = typingUsers.length > 0;
   useEffect(() => {
     if (!hasTypingUsers) return;
@@ -150,18 +196,61 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
     return () => clearInterval(interval);
   }, [hasTypingUsers]);
 
+  const loadHistory = useCallback(async () => {
+    setIsLoadingHistory(true);
+    setHistoryError(null);
+    try {
+      const history = await ChatService.getMessages(room.id, participant.session_token, undefined, {
+        limit: PAGE_SIZE,
+      });
+      setHasMoreHistory(history.length >= PAGE_SIZE);
+      setMessages((prev) => mergeSortedMessages(prev, history));
+    } catch (err: any) {
+      setHistoryError(err?.message || 'Failed to load messages.');
+    } finally {
+      setIsLoadingHistory(false);
+    }
+  }, [room.id, participant.session_token]);
+
+  const handleLoadMore = useCallback(async () => {
+    const oldestReal = messages.find((m) => !m.is_system && !m.id.startsWith('temp-'));
+    if (!oldestReal || isLoadingMore) return;
+    setIsLoadingMore(true);
+    try {
+      const older = await ChatService.getMessages(room.id, participant.session_token, undefined, {
+        limit: PAGE_SIZE,
+        before: oldestReal.created_at,
+      });
+      setHasMoreHistory(older.length >= PAGE_SIZE);
+      if (older.length > 0) {
+        setMessages((prev) => mergeSortedMessages(prev, older));
+      }
+    } catch {
+      showToast('Failed to load earlier messages');
+    } finally {
+      setIsLoadingMore(false);
+    }
+  }, [messages, isLoadingMore, room.id, participant.session_token, showToast]);
+
   // Initial message history & real-time subscription
   useEffect(() => {
     let active = true;
     hasExpiredRef.current = false;
 
-    ChatService.getMessages(room.id, participant.session_token)
+    ChatService.getMessages(room.id, participant.session_token, undefined, { limit: PAGE_SIZE })
       .then((history) => {
         if (!active) return;
+        setHistoryError(null);
+        setHasMoreHistory(history.length >= PAGE_SIZE);
         setMessages((prev) => mergeSortedMessages(prev, history));
       })
-      .catch(() => {
-        // Transient load error; WS reconnect sync will retry
+      .catch((err: any) => {
+        if (!active) return;
+        setHistoryError(err?.message || 'Failed to load messages.');
+      })
+      .finally(() => {
+        if (!active) return;
+        setIsLoadingHistory(false);
       });
 
     const unsubscribe = ChatService.subscribeToRoom(room, participant, {
@@ -170,6 +259,31 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
         if (newMsg.participant_id !== participant.id) {
           sounds.playReceived();
         }
+      },
+      onMessageDelivered: (messageId) => {
+        setMessages((prev) => {
+          let changed = false;
+          const next = prev.map((m) => {
+            if (m.id === messageId && m.status !== 'delivered') {
+              changed = true;
+              return { ...m, status: 'delivered' as const };
+            }
+            return m;
+          });
+          return changed ? next : prev;
+        });
+      },
+      onMessageUpdated: (updated) => {
+        setMessages((prev) => mergeSortedMessages(prev, [updated]));
+      },
+      onMessageDeleted: (messageId, deletedAt) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? { ...m, content: '', deleted_at: deletedAt, reactions: undefined }
+              : m
+          )
+        );
       },
       onParticipantsUpdate: (updatedParticipants) => {
         setParticipants(updatedParticipants);
@@ -200,16 +314,151 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
       active = false;
       unsubscribe();
     };
-  }, [room, participant, triggerExpired]);
+  }, [room, participant, triggerExpired, reconnectNonce]);
+
+  const sendWithOptimistic = useCallback(
+    async (content: string, existingClientId?: string, replyToId?: string) => {
+      const clientId = existingClientId || generateUuid();
+      const tempId = `temp-${clientId}`;
+      const replyTarget = replyToId ? messages.find((m) => m.id === replyToId) : undefined;
+      const optimistic: Message = {
+        id: tempId,
+        client_id: clientId,
+        room_id: room.id,
+        participant_id: participant.id,
+        nickname: participant.nickname,
+        content,
+        created_at: new Date().toISOString(),
+        status: 'sending',
+        ...(replyTarget
+          ? {
+              reply_to_id: replyTarget.id,
+              reply_to_preview: {
+                id: replyTarget.id,
+                nickname: replyTarget.nickname,
+                content: replyTarget.content.slice(0, 60),
+              },
+            }
+          : {}),
+      };
+
+      setMessages((prev) => {
+        const exists = prev.some((m) => m.client_id === clientId);
+        if (exists) {
+          return prev.map((m) =>
+            m.client_id === clientId ? { ...m, status: 'sending' } : m
+          );
+        }
+        return [...prev, optimistic];
+      });
+
+      try {
+        const msg = await ChatService.sendMessage(room, participant, content, clientId, replyToId);
+        sounds.playSent();
+        setMessages((prev) =>
+          mergeSortedMessages(prev, [{ ...msg, client_id: clientId, status: msg.status || 'sent' }])
+        );
+      } catch (err) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.client_id === clientId || m.id === tempId ? { ...m, status: 'failed' } : m
+          )
+        );
+        throw err;
+      }
+    },
+    [room, participant, messages]
+  );
 
   const handleSendMessage = useCallback(
     async (content: string) => {
-      const msg = await ChatService.sendMessage(room, participant, content);
-      sounds.playSent();
-      setMessages((prev) => mergeSortedMessages(prev, [msg]));
+      const replyId = replyingTo?.id;
+      setReplyingTo(null);
+      await sendWithOptimistic(content, undefined, replyId);
     },
-    [room, participant]
+    [sendWithOptimistic, replyingTo]
   );
+
+  const handleSaveEdit = useCallback(
+    async (messageId: string, content: string) => {
+      const updated = await ChatService.editMessage(room, participant, messageId, content);
+      setMessages((prev) => mergeSortedMessages(prev, [updated]));
+      showToast('Message edited');
+    },
+    [room, participant, showToast]
+  );
+
+  const handleDeleteMessage = useCallback(
+    async (msg: Message) => {
+      try {
+        const { messageId, deleted_at } = await ChatService.deleteMessage(room, participant, msg.id);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? { ...m, content: '', deleted_at, reactions: undefined }
+              : m
+          )
+        );
+        if (editingMessage?.id === messageId) setEditingMessage(null);
+        showToast('Message deleted');
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to delete message');
+      }
+    },
+    [room, participant, editingMessage, showToast]
+  );
+
+  const handleToggleReaction = useCallback(
+    async (msg: Message, emoji: string) => {
+      try {
+        const updated = await ChatService.toggleReaction(room, participant, msg.id, emoji);
+        setMessages((prev) => mergeSortedMessages(prev, [updated]));
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to react');
+      }
+    },
+    [room, participant, showToast]
+  );
+
+  const handleCopyMessage = useCallback(
+    async (content: string) => {
+      try {
+        await navigator.clipboard.writeText(content);
+        showToast('Copied to clipboard');
+      } catch {
+        showToast('Unable to copy');
+      }
+    },
+    [showToast]
+  );
+
+  const handleReplyMessage = useCallback((msg: Message) => {
+    setEditingMessage(null);
+    setReplyingTo(msg);
+  }, []);
+
+  const handleEditMessage = useCallback((msg: Message) => {
+    setReplyingTo(null);
+    setEditingMessage(msg);
+  }, []);
+
+  const handleRetryMessage = useCallback(
+    (msg: Message) => {
+      void sendWithOptimistic(msg.content, msg.client_id, msg.reply_to_id).catch(() => {
+        showToast('Still unable to send. Please check your connection.');
+      });
+    },
+    [sendWithOptimistic, showToast]
+  );
+
+  const handleDismissMessage = useCallback((msg: Message) => {
+    setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+  }, []);
+
+  const handleManualReconnect = useCallback(() => {
+    setConnectionStatus('reconnecting');
+    setReconnectNonce((n) => n + 1);
+  }, []);
 
   const handleTypingChange = useCallback(
     (isTyping: boolean) => {
@@ -228,36 +477,30 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
       await ChatService.destroyRoom(room, participant.session_token);
       showToast('Room deleted and all messages wiped.');
       setTimeout(() => {
-        if (onRoomDeleted) {
-          onRoomDeleted();
-        } else {
-          onLeaveRoom();
-        }
+        if (onRoomDeleted) onRoomDeleted();
+        else onLeaveRoom();
       }, 300);
     } catch {
-      if (onRoomDeleted) {
-        onRoomDeleted();
-      } else {
-        onLeaveRoom();
-      }
+      if (onRoomDeleted) onRoomDeleted();
+      else onLeaveRoom();
     }
   };
 
   const activeCount = participants.length > 0 ? participants.length : 1;
 
   return (
-    <div className="flex-1 flex flex-col w-full bg-surface min-h-[calc(100vh-4rem)] pt-16">
-      {/* Main Chat Workspace Viewport */}
-      <div className="max-w-4xl w-full mx-auto flex flex-col h-[calc(100vh-4rem)] bg-surface shadow-xs sm:border-x border-outline-variant/40 relative">
+    <div className="flex-1 flex flex-col w-full bg-surface min-h-[calc(100dvh-4rem)] pt-16">
+      {/* Main Chat Workspace Viewport (100dvh safe for mobile keyboards & URL bars) */}
+      <div className="max-w-4xl w-full mx-auto flex flex-col h-[calc(100dvh-4rem)] bg-surface shadow-xs sm:border-x border-outline-variant/40 relative">
         {/* Top Chat Bar */}
-        <div className="h-16 px-4 sm:px-6 bg-surface flex items-center justify-between border-b border-outline-variant/50 flex-shrink-0 z-20">
-          {/* Left: Back Arrow + Avatar + Room Title + Live Status */}
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="h-16 px-3 sm:px-6 bg-surface flex items-center justify-between border-b border-outline-variant/50 flex-shrink-0 z-20 relative">
+          {/* Left: Back Arrow + Avatar + Room Title + Presence Trigger */}
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={onLeaveRoom}
               title="Leave Chat"
-              className="w-9 h-9 -ml-2 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
+              className="w-9 h-9 -ml-1 sm:-ml-2 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
             >
               <span className="material-symbols-outlined text-[22px]">arrow_back</span>
             </button>
@@ -278,13 +521,11 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
             </div>
 
             <div className="flex flex-col min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="text-sm sm:text-base font-bold text-on-surface truncate">
-                  Room {room.room_token}
-                </span>
-              </div>
+              <span className="text-sm sm:text-base font-bold text-on-surface truncate">
+                Room {room.room_token}
+              </span>
               <span
-                className={`text-xs font-medium flex items-center gap-1 ${
+                className={`text-xs font-medium flex items-center gap-1.5 ${
                   connectionStatus === 'connected'
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : connectionStatus === 'reconnecting'
@@ -292,23 +533,59 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
                     : 'text-rose-600 dark:text-rose-400'
                 }`}
               >
-                {connectionStatus === 'connected'
-                  ? `${activeCount} active now`
-                  : connectionStatus === 'reconnecting'
-                  ? 'Reconnecting…'
-                  : 'Disconnected'}
+                {connectionStatus === 'connected' ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowPresencePopover((p) => !p)}
+                    className="hover:underline text-left"
+                  >
+                    {activeCount} active now
+                  </button>
+                ) : connectionStatus === 'reconnecting' ? (
+                  'Reconnecting…'
+                ) : (
+                  <>
+                    <span>Disconnected</span>
+                    <button
+                      type="button"
+                      onClick={handleManualReconnect}
+                      className="underline font-semibold hover:opacity-80"
+                    >
+                      Retry
+                    </button>
+                  </>
+                )}
               </span>
             </div>
           </div>
 
-          {/* Right: Countdown Pill + Share Button + Delete Button */}
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          {/* Right: Countdown + Search + Share + Delete */}
+          <div className="flex items-center gap-1 sm:gap-1.5">
             <RoomTimer
               expiresAt={room.expires_at}
               createdAt={room.created_at}
               onExpire={triggerExpired}
               variant="badge"
             />
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowSearch((s) => {
+                  if (s) setSearchQuery('');
+                  return !s;
+                });
+              }}
+              title="Search messages"
+              aria-label="Search messages"
+              className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
+                showSearch
+                  ? 'bg-primary/15 text-primary'
+                  : 'text-on-surface-variant hover:bg-surface-container hover:text-on-surface'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[20px]">search</span>
+            </button>
 
             <button
               type="button"
@@ -328,9 +605,49 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
               <span className="material-symbols-outlined text-[20px]">delete</span>
             </button>
           </div>
+
+          {/* Participants Presence Popover */}
+          {showPresencePopover && (
+            <div className="absolute top-16 left-4 sm:left-16 mt-1 w-60 bg-surface border border-outline-variant/70 rounded-2xl shadow-xl p-3 z-30 animate-pop-in">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-bold text-on-surface">
+                  Participants ({activeCount})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowPresencePopover(false)}
+                  aria-label="Close participants list"
+                  className="text-on-surface-variant hover:text-on-surface text-xs"
+                >
+                  ×
+                </button>
+              </div>
+              <ul className="space-y-1.5 max-h-48 overflow-y-auto">
+                {(participants.length > 0 ? participants : [{ id: participant.id, nickname: participant.nickname, online: true }]).map((p) => (
+                  <li key={p.id} className="flex items-center justify-between text-xs py-1 px-1.5 rounded-lg hover:bg-surface-container">
+                    <span className="truncate font-medium text-on-surface">
+                      {p.nickname} {p.id === participant.id ? '(you)' : ''}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 text-[10px] font-medium ${
+                        p.online === false ? 'text-amber-500' : 'text-emerald-500'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          p.online === false ? 'bg-amber-500' : 'bg-emerald-500'
+                        }`}
+                      />
+                      {p.online === false ? 'away' : 'online'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
 
-        {/* Sleek Lifespan Progress Line */}
+        {/* Lifespan Progress Line */}
         <RoomTimer
           expiresAt={room.expires_at}
           createdAt={room.created_at}
@@ -338,18 +655,62 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
           variant="bar"
         />
 
+        {/* In-Room Search Bar */}
+        {showSearch && (
+          <div className="px-4 py-2 bg-surface-container-low border-b border-outline-variant/40 flex items-center gap-2 animate-fade-in">
+            <span className="material-symbols-outlined text-[18px] text-on-surface-variant">search</span>
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search loaded messages…"
+              autoFocus
+              className="flex-1 bg-transparent text-xs text-on-surface placeholder:text-on-surface-variant/60 outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="text-xs text-on-surface-variant hover:text-on-surface"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Messages List Feed */}
         <MessageList
           messages={messages}
           currentParticipant={participant}
           typingUsers={typingUsers}
+          isLoadingHistory={isLoadingHistory}
+          historyError={historyError}
+          hasMoreHistory={hasMoreHistory}
+          isLoadingMore={isLoadingMore}
+          searchQuery={searchQuery}
+          onLoadMore={handleLoadMore}
+          onRetryLoadHistory={loadHistory}
+          onRetryMessage={handleRetryMessage}
+          onDismissMessage={handleDismissMessage}
+          onReplyMessage={handleReplyMessage}
+          onEditMessage={handleEditMessage}
+          onDeleteMessage={handleDeleteMessage}
+          onToggleReaction={handleToggleReaction}
+          onCopyMessage={handleCopyMessage}
           onOpenShareModal={handleOpenShareModal}
         />
 
         {/* Message Input Composer */}
         <MessageInput
+          key={editingMessage?.id ?? 'composer'}
           onSendMessage={handleSendMessage}
+          onSaveEdit={handleSaveEdit}
           onTypingChange={handleTypingChange}
+          replyingTo={replyingTo}
+          onCancelReply={() => setReplyingTo(null)}
+          editingMessage={editingMessage}
+          onCancelEdit={() => setEditingMessage(null)}
           disabled={isExpired}
         />
       </div>

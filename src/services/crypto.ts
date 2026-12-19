@@ -82,3 +82,43 @@ export function formatTimeRemaining(msRemaining: number): {
 
   return { formatted, isUrgent, isExpired: false };
 }
+
+const graphemeSegmenter =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+const EMOJI_START_RE = /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)/u;
+
+/**
+ * Truncate text by Unicode grapheme cluster so compound emojis, flags, and skin tones never split.
+ */
+export function sliceGraphemes(text: string, maxGraphemes: number): string {
+  if (!text) return '';
+  if (!graphemeSegmenter) {
+    return Array.from(text).slice(0, maxGraphemes).join('');
+  }
+  const segments = Array.from(graphemeSegmenter.segment(text), (s) => s.segment);
+  if (segments.length <= maxGraphemes) return text;
+  return segments.slice(0, maxGraphemes).join('') + '…';
+}
+
+/**
+ * Validate that a reaction string is a single valid Unicode emoji grapheme.
+ */
+export function isValidEmojiReaction(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  if (/[<>a-zA-Z\s]/.test(trimmed)) return false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 32 || code === 127) return false;
+  }
+  if (!EMOJI_START_RE.test(trimmed)) return false;
+  if (graphemeSegmenter) {
+    const segs = Array.from(graphemeSegmenter.segment(trimmed));
+    if (segs.length !== 1) return false;
+  }
+  return true;
+}

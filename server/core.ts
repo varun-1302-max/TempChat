@@ -19,6 +19,15 @@ export interface Participant {
   last_seen_at: string;
 }
 
+export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'failed';
+
+export interface ReplyPreview {
+  id: string;
+  nickname: string;
+  content: string;
+  deleted?: boolean;
+}
+
 export interface Message {
   id: string;
   room_id: string;
@@ -27,6 +36,13 @@ export interface Message {
   content: string;
   created_at: string;
   is_system?: boolean;
+  client_id?: string;
+  status?: MessageStatus;
+  edited_at?: string;
+  deleted_at?: string;
+  reply_to_id?: string;
+  reply_to_preview?: ReplyPreview;
+  reactions?: Record<string, string[]>;
 }
 
 export interface TypingUser {
@@ -39,6 +55,7 @@ interface RoomStore {
   room: Room;
   participants: Map<string, Participant>;
   messages: Message[];
+  deliveredByMessage: Map<string, Set<string>>;
   typingUsers: Map<string, TypingUser>;
   disconnectTimers: Map<string, NodeJS.Timeout>;
   creatorId: string;
@@ -73,7 +90,44 @@ const ROOM_TOKEN_RE = /^tc-[a-z0-9]{4}-[a-z0-9]{4}$/;
 const ROUTE_ROOM_TOKEN = /^\/api\/rooms\/([^/]+)$/;
 const ROUTE_ROOM_JOIN = /^\/api\/rooms\/([^/]+)\/join$/;
 const ROUTE_ROOM_MESSAGES = /^\/api\/rooms\/([^/]+)\/messages$/;
+const ROUTE_ROOM_MESSAGE_ID = /^\/api\/rooms\/([^/]+)\/messages\/([^/]+)$/;
+const ROUTE_ROOM_MESSAGE_REACTIONS = /^\/api\/rooms\/([^/]+)\/messages\/([^/]+)\/reactions$/;
 const ROUTE_ROOM_LEAVE = /^\/api\/rooms\/([^/]+)\/leave$/;
+const MAX_DISTINCT_REACTIONS_PER_MSG = 50;
+
+const graphemeSegmenter =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+const EMOJI_START_RE = /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)/u;
+
+export function sliceGraphemes(text: string, maxGraphemes: number): string {
+  if (!text) return '';
+  if (!graphemeSegmenter) {
+    return Array.from(text).slice(0, maxGraphemes).join('');
+  }
+  const segments = Array.from(graphemeSegmenter.segment(text), (s) => s.segment);
+  if (segments.length <= maxGraphemes) return text;
+  return segments.slice(0, maxGraphemes).join('') + '…';
+}
+
+export function isValidEmojiReaction(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  if (/[<>a-zA-Z\s]/.test(trimmed)) return false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 32 || code === 127) return false;
+  }
+  if (!EMOJI_START_RE.test(trimmed)) return false;
+  if (graphemeSegmenter) {
+    const segs = Array.from(graphemeSegmenter.segment(trimmed));
+    if (segs.length !== 1) return false;
+  }
+  return true;
+}
 
 const RATE_WINDOW_MS = 3000;
 const MSG_RATE_LIMIT = 5;
@@ -322,7 +376,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     applyCors(req, res);
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Session-Token');
     res.end(status === 204 ? undefined : JSON.stringify(data));
   }
@@ -331,10 +385,11 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
     return new Date(room.expires_at).getTime() <= now;
   }
 
-  function publicParticipants(store: RoomStore): { id: string; nickname: string }[] {
+  function publicParticipants(store: RoomStore): { id: string; nickname: string; online: boolean }[] {
     return Array.from(store.participants.values()).map((p) => ({
       id: p.id,
       nickname: p.nickname,
+      online: (activeParticipantSockets.get(p.id) || 0) > 0,
     }));
   }
 
@@ -546,6 +601,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         roomId?: string;
         participantId?: string;
         sessionToken?: string;
+        messageId?: string;
         isTyping?: boolean;
         typingUsers?: unknown[];
       };
@@ -635,6 +691,27 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         safeSend(ws, JSON.stringify({ type: 'PONG' }));
         return;
       }
+      if (data.type === 'DELIVERED' && typeof data.messageId === 'string') {
+        const msg = currentStore.messages.find((m) => m.id === data.messageId);
+        if (msg && msg.participant_id !== authedParticipantId) {
+          let acks = currentStore.deliveredByMessage.get(msg.id);
+          if (!acks) {
+            acks = new Set();
+            currentStore.deliveredByMessage.set(msg.id, acks);
+          }
+          const wasEmpty = acks.size === 0;
+          acks.add(authedParticipantId);
+          msg.status = 'delivered';
+          if (wasEmpty) {
+            broadcastToRoom(authedRoomId, {
+              type: 'MESSAGE_DELIVERED',
+              roomId: authedRoomId,
+              messageId: msg.id,
+            });
+          }
+        }
+        return;
+      }
       if (data.type === 'TYPING') {
         const isTyping =
           typeof data.isTyping === 'boolean'
@@ -651,11 +728,15 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           currentStore.typingUsers.delete(authedParticipantId);
         }
 
-        broadcastToRoom(authedRoomId, {
-          type: 'TYPING',
-          roomId: authedRoomId,
-          typingUsers: Array.from(currentStore.typingUsers.values()),
-        });
+        broadcastToRoom(
+          authedRoomId,
+          {
+            type: 'TYPING',
+            roomId: authedRoomId,
+            typingUsers: Array.from(currentStore.typingUsers.values()),
+          },
+          ws
+        );
       }
     });
 
@@ -787,6 +868,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           room,
           participants: new Map([[participant.id, participant]]),
           messages: [],
+          deliveredByMessage: new Map(),
           typingUsers: new Map(),
           disconnectTimers: new Map(),
           creatorId: participant.id,
@@ -890,6 +972,22 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           }
         }
 
+        const before = searchParams.get('before');
+        const rawLimit = Number(searchParams.get('limit'));
+        if (before || (Number.isFinite(rawLimit) && rawLimit > 0)) {
+          const limit = Math.min(200, Math.max(1, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 50));
+          let list = store.messages;
+          if (before) {
+            const beforeMs = Date.parse(before);
+            if (Number.isFinite(beforeMs)) {
+              list = list.filter((m) => Date.parse(m.created_at) < beforeMs);
+            }
+          }
+          const page = list.slice(Math.max(0, list.length - limit));
+          sendJson(req, res, 200, page);
+          return true;
+        }
+
         sendJson(req, res, 200, store.messages);
         return true;
       }
@@ -931,6 +1029,20 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         }
 
         const now = new Date();
+        const clientId = typeof body.clientId === 'string' ? sanitizeText(body.clientId, 64) : undefined;
+        const replyToId = typeof body.replyToId === 'string' && UUID_RE.test(body.replyToId) ? body.replyToId : undefined;
+        let replyPreview: ReplyPreview | undefined;
+        if (replyToId) {
+          const target = store.messages.find((m) => m.id === replyToId);
+          if (target) {
+            replyPreview = {
+              id: target.id,
+              nickname: target.nickname,
+              content: target.deleted_at ? 'This message was deleted' : sliceGraphemes(target.content, 60),
+              ...(target.deleted_at ? { deleted: true } : {}),
+            };
+          }
+        }
         // Always derive nickname from the verified server-side participant record
         const message: Message = {
           id: crypto.randomUUID(),
@@ -939,17 +1051,162 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           nickname: participant.nickname,
           content,
           created_at: now.toISOString(),
+          status: 'sent',
+          ...(clientId ? { client_id: clientId } : {}),
+          ...(replyPreview ? { reply_to_id: replyPreview.id, reply_to_preview: replyPreview } : {}),
         };
 
         store.messages.push(message);
         if (store.messages.length > maxMessagesPerRoom) {
-          store.messages.splice(0, store.messages.length - maxMessagesPerRoom);
+          const evicted = store.messages.splice(0, store.messages.length - maxMessagesPerRoom);
+          for (const m of evicted) {
+            store.deliveredByMessage.delete(m.id);
+          }
         }
         store.room.last_activity_at = now.toISOString();
         participant.last_seen_at = now.toISOString();
 
         broadcastToRoom(roomId, { type: 'MESSAGE', roomId, message });
         sendJson(req, res, 201, message);
+        return true;
+      }
+
+      // EDIT MESSAGE: PATCH /api/rooms/:roomId/messages/:messageId
+      const editMsgMatch = req.method === 'PATCH' ? pathname.match(ROUTE_ROOM_MESSAGE_ID) : null;
+      if (editMsgMatch) {
+        const [, roomId, messageId] = editMsgMatch;
+        if (!UUID_RE.test(roomId) || !UUID_RE.test(messageId)) {
+          sendJson(req, res, 404, { error: 'Message not found' });
+          return true;
+        }
+        const store = rooms.get(roomId);
+        if (!store || isExpired(store.room)) {
+          if (store) destroyRoomInternal(roomId, true);
+          sendJson(req, res, 404, { error: 'Room expired or not found' });
+          return true;
+        }
+        const body = await parseJsonBody(req, maxBodyBytes);
+        const participantId = typeof body.participantId === 'string' ? body.participantId : '';
+        const sessionToken = getHeaderToken(req) || (typeof body.sessionToken === 'string' ? body.sessionToken : '');
+        const participant = verifyParticipant(store, participantId, sessionToken);
+        if (!participant) {
+          sendJson(req, res, 401, { error: 'Valid participant session required' });
+          return true;
+        }
+        const msg = store.messages.find((m) => m.id === messageId);
+        if (!msg) {
+          sendJson(req, res, 404, { error: 'Message not found' });
+          return true;
+        }
+        if (msg.participant_id !== participant.id) {
+          sendJson(req, res, 403, { error: 'You can only edit your own messages' });
+          return true;
+        }
+        if (msg.deleted_at) {
+          sendJson(req, res, 400, { error: 'Cannot edit a deleted message' });
+          return true;
+        }
+        const content = sanitizeText(body.content, 2000);
+        if (!content) {
+          sendJson(req, res, 400, { error: 'Message cannot be empty' });
+          return true;
+        }
+        msg.content = content;
+        msg.edited_at = new Date().toISOString();
+        broadcastToRoom(roomId, { type: 'MESSAGE_UPDATED', roomId, message: msg });
+        sendJson(req, res, 200, msg);
+        return true;
+      }
+
+      // DELETE MESSAGE (tombstone): DELETE /api/rooms/:roomId/messages/:messageId
+      const delMsgMatch = req.method === 'DELETE' ? pathname.match(ROUTE_ROOM_MESSAGE_ID) : null;
+      if (delMsgMatch) {
+        const [, roomId, messageId] = delMsgMatch;
+        if (!UUID_RE.test(roomId) || !UUID_RE.test(messageId)) {
+          sendJson(req, res, 404, { error: 'Message not found' });
+          return true;
+        }
+        const store = rooms.get(roomId);
+        if (!store || isExpired(store.room)) {
+          if (store) destroyRoomInternal(roomId, true);
+          sendJson(req, res, 404, { error: 'Room expired or not found' });
+          return true;
+        }
+        const sessionToken = getHeaderToken(req);
+        const participant = verifyRoomSession(store, sessionToken);
+        if (!participant) {
+          sendJson(req, res, 401, { error: 'Valid participant session required' });
+          return true;
+        }
+        const msg = store.messages.find((m) => m.id === messageId);
+        if (!msg) {
+          sendJson(req, res, 404, { error: 'Message not found' });
+          return true;
+        }
+        if (msg.participant_id !== participant.id) {
+          sendJson(req, res, 403, { error: 'You can only delete your own messages' });
+          return true;
+        }
+        msg.content = '';
+        msg.deleted_at = new Date().toISOString();
+        delete msg.reactions;
+        broadcastToRoom(roomId, { type: 'MESSAGE_DELETED', roomId, messageId: msg.id, deleted_at: msg.deleted_at });
+        sendJson(req, res, 200, { success: true, messageId: msg.id, deleted_at: msg.deleted_at });
+        return true;
+      }
+
+      // TOGGLE EMOJI REACTION: POST /api/rooms/:roomId/messages/:messageId/reactions
+      const reactMatch = req.method === 'POST' ? pathname.match(ROUTE_ROOM_MESSAGE_REACTIONS) : null;
+      if (reactMatch) {
+        const [, roomId, messageId] = reactMatch;
+        if (!UUID_RE.test(roomId) || !UUID_RE.test(messageId)) {
+          sendJson(req, res, 404, { error: 'Message not found' });
+          return true;
+        }
+        const store = rooms.get(roomId);
+        if (!store || isExpired(store.room)) {
+          if (store) destroyRoomInternal(roomId, true);
+          sendJson(req, res, 404, { error: 'Room expired or not found' });
+          return true;
+        }
+        const body = await parseJsonBody(req, maxBodyBytes);
+        const participantId = typeof body.participantId === 'string' ? body.participantId : '';
+        const sessionToken = getHeaderToken(req) || (typeof body.sessionToken === 'string' ? body.sessionToken : '');
+        const participant = verifyParticipant(store, participantId, sessionToken);
+        if (!participant) {
+          sendJson(req, res, 401, { error: 'Valid participant session required' });
+          return true;
+        }
+        const emoji = body.emoji;
+        if (!isValidEmojiReaction(emoji)) {
+          sendJson(req, res, 400, { error: 'Invalid Unicode emoji reaction' });
+          return true;
+        }
+        const msg = store.messages.find((m) => m.id === messageId);
+        if (!msg || msg.deleted_at) {
+          sendJson(req, res, 404, { error: 'Message not found or deleted' });
+          return true;
+        }
+        const key = emoji.trim();
+        const reactions: Record<string, string[]> = { ...(msg.reactions || {}) };
+        const existing = reactions[key] || [];
+        if (existing.includes(participant.id)) {
+          const next = existing.filter((id) => id !== participant.id);
+          if (next.length === 0) {
+            delete reactions[key];
+          } else {
+            reactions[key] = next;
+          }
+        } else {
+          if (!reactions[key] && Object.keys(reactions).length >= MAX_DISTINCT_REACTIONS_PER_MSG) {
+            sendJson(req, res, 400, { error: 'Reaction limit reached for this message' });
+            return true;
+          }
+          reactions[key] = [...existing, participant.id];
+        }
+        msg.reactions = Object.keys(reactions).length > 0 ? reactions : undefined;
+        broadcastToRoom(roomId, { type: 'MESSAGE_UPDATED', roomId, message: msg });
+        sendJson(req, res, 200, msg);
         return true;
       }
 
