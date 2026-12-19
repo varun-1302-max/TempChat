@@ -781,6 +781,189 @@ async function verify() {
         headers: { 'X-Session-Token': cPw.participant.session_token },
       });
 
+      // Slice 3C: Disappearing messages & atomic one-time-view (uses fresh core to avoid editLimiter bleed)
+      console.log('\n8c. Slice 3C Disappearing Messages & Atomic One-Time-View...');
+      const coreEph = createTempChatCore({ minDurationMinutes: 1, cleanupIntervalMs: 60_000 });
+      const ephSrv = http.createServer(async (req, res) => {
+        await coreEph.handleApiRequest(req, res);
+      });
+      await new Promise<void>((resolve) => ephSrv.listen(0, '127.0.0.1', resolve));
+      const ephPort = (ephSrv.address() as { port: number }).port;
+      const ephBase = `http://127.0.0.1:${ephPort}`;
+
+      try {
+        const cEph = await (await fetch(`${ephBase}/api/rooms`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nickname: 'EphOwner', durationMinutes: 10 }),
+        })).json();
+        const jEph1 = await (await fetch(`${ephBase}/api/rooms/${cEph.room.room_token}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nickname: 'Viewer1' }),
+        })).json();
+        const jEph2 = await (await fetch(`${ephBase}/api/rooms/${cEph.room.room_token}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nickname: 'Viewer2' }),
+        })).json();
+
+        const badTtl = await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': cEph.participant.session_token },
+          body: JSON.stringify({ participantId: cEph.participant.id, content: 'Bad TTL', ttlSeconds: 2 }),
+        });
+        assert(badTtl.status === 400, 'Invalid message TTL (<10s) rejected with 400');
+
+        const ttlMsg = await (await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': cEph.participant.session_token },
+          body: JSON.stringify({ participantId: cEph.participant.id, content: 'Vanishes soon', ttlSeconds: 15 }),
+        })).json();
+        assert(Boolean(ttlMsg.expires_at), 'Disappearing message sets server-authoritative expires_at');
+
+        const voMsg = await (await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': cEph.participant.session_token },
+          body: JSON.stringify({ participantId: cEph.participant.id, content: 'Top secret once', viewOnce: true }),
+        })).json();
+        assert(voMsg.view_once === true && voMsg.content === '', 'View-once message hides plaintext from send response');
+
+        const listCheck = await (await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages`, {
+          headers: { 'X-Session-Token': jEph1.participant.session_token },
+        })).json();
+        const voInList = listCheck.find((m: any) => m.id === voMsg.id);
+        assert(Boolean(voInList) && voInList.content === '', 'GET /messages never leaks unviewed view-once plaintext');
+
+        const senderView = await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages/${voMsg.id}/view`, {
+          method: 'POST',
+          headers: { 'X-Session-Token': cEph.participant.session_token },
+        });
+        assert(senderView.status === 403, 'Sender cannot consume own view-once message (403)');
+
+        const editVo = await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages/${voMsg.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': cEph.participant.session_token },
+          body: JSON.stringify({ participantId: cEph.participant.id, content: 'Edited secret' }),
+        });
+        assert(editVo.status === 400, 'Editing view-once message rejected (400)');
+
+        const reactVo = await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages/${voMsg.id}/reactions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': jEph1.participant.session_token },
+          body: JSON.stringify({ participantId: jEph1.participant.id, emoji: '👍' }),
+        });
+        assert(reactVo.status === 400, 'Reacting to unviewed view-once message rejected (400)');
+
+        // Concurrent reveals: EXACTLY ONE recipient gets 200 + plaintext, the other gets 410
+        const [rev1, rev2] = await Promise.all([
+          fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages/${voMsg.id}/view`, {
+            method: 'POST',
+            headers: { 'X-Session-Token': jEph1.participant.session_token },
+          }),
+          fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages/${voMsg.id}/view`, {
+            method: 'POST',
+            headers: { 'X-Session-Token': jEph2.participant.session_token },
+          }),
+        ]);
+        const statuses = [rev1.status, rev2.status].sort();
+        const winner = rev1.status === 200 ? await rev1.json() : await rev2.json();
+        assert(statuses[0] === 200 && statuses[1] === 410 && winner.content === 'Top secret once', `Concurrent view-once reveals atomic (statuses=${statuses.join(',')})`);
+
+        const reView = await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages/${voMsg.id}/view`, {
+          method: 'POST',
+          headers: { 'X-Session-Token': jEph1.participant.session_token },
+        });
+        assert(reView.status === 410, 'Subsequent view-once reveal rejected with 410');
+
+        const reactConsumedVo = await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages/${voMsg.id}/reactions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': jEph1.participant.session_token },
+          body: JSON.stringify({ participantId: jEph1.participant.id, emoji: '👍' }),
+        });
+        assert(reactConsumedVo.status === 404, 'Reacting to consumed view-once message rejected (404)');
+
+        // TTL validation: strict integer 10..3600 seconds (use fresh participants to stay under 5/3s messageLimiter)
+        const jTtl1 = await (await fetch(`${ephBase}/api/rooms/${cEph.room.room_token}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nickname: 'TtlTester1' }),
+        })).json();
+        const jTtl2 = await (await fetch(`${ephBase}/api/rooms/${cEph.room.room_token}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nickname: 'TtlTester2' }),
+        })).json();
+        const badTtls: unknown[] = [9, 3601, 10.5, '30', -5];
+        for (let idx = 0; idx < badTtls.length; idx++) {
+          const badTtl = badTtls[idx];
+          const sender = idx < 3 ? jTtl1 : jTtl2;
+          const badRes = await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Session-Token': sender.participant.session_token },
+            body: JSON.stringify({ participantId: sender.participant.id, content: 'Bad TTL', ttlSeconds: badTtl }),
+          });
+          assert(badRes.status === 400, `Malformed/out-of-range ttlSeconds (${JSON.stringify(badTtl)}) rejected (400)`);
+        }
+
+        const ttl10Msg = await (await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': jTtl2.participant.session_token },
+          body: JSON.stringify({ participantId: jTtl2.participant.id, content: 'Ephemeral 10s secret', ttlSeconds: 10 }),
+        })).json();
+        assert(Boolean(ttl10Msg.expires_at), 'Valid minimum ttlSeconds (10) accepted (201)');
+
+        const ttl3600Res = await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': jTtl2.participant.session_token },
+          body: JSON.stringify({ participantId: jTtl2.participant.id, content: 'Valid max TTL', ttlSeconds: 3600 }),
+        });
+        assert(ttl3600Res.status === 201, 'Valid maximum ttlSeconds (3600) accepted (201)');
+
+        // Wait past 10s TTL (cleanupIntervalMs=60s so periodic sweep has NOT run yet)
+        await new Promise((r) => setTimeout(r, 10_200));
+
+        const reactExpired = await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages/${ttl10Msg.id}/reactions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': jEph1.participant.session_token },
+          body: JSON.stringify({ participantId: jEph1.participant.id, emoji: '🔥' }),
+        });
+        assert(reactExpired.status === 404, 'Reacting to expired message before sweep rejected (404)');
+
+        const replyExpired = await (await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': jEph1.participant.session_token },
+          body: JSON.stringify({ participantId: jEph1.participant.id, content: 'Reply after expiry', replyToId: ttl10Msg.id }),
+        })).json();
+        assert(
+          replyExpired.reply_to_preview?.deleted === true &&
+            replyExpired.reply_to_preview?.content === 'This message was deleted',
+          'Reply preview does not leak expired message content before sweep'
+        );
+
+        // Dedicated view-once rate limiter returns 429 on burst (>15/min)
+        let sawView429 = false;
+        for (let i = 0; i < 18; i++) {
+          const r = await fetch(`${ephBase}/api/rooms/${cEph.room.id}/messages/00000000-0000-4000-8000-000000000000/view`, {
+            method: 'POST',
+            headers: { 'X-Session-Token': jEph2.participant.session_token },
+          });
+          if (r.status === 429) {
+            sawView429 = true;
+            break;
+          }
+        }
+        assert(sawView429, 'View-once endpoint rate limiter enforces 429 on burst');
+
+        await fetch(`${ephBase}/api/rooms/${cEph.room.id}`, {
+          method: 'DELETE',
+          headers: { 'X-Session-Token': cEph.participant.session_token },
+        });
+      } finally {
+        await coreEph.close();
+        await new Promise<void>((resolve) => ephSrv.close(() => resolve()));
+      }
+
       // Auto-expiry closes WS & cleans maps
       const c2 = await (await fetch(`${tBase}/api/rooms`, {
         method: 'POST',

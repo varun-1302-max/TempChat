@@ -48,6 +48,9 @@ export interface Message {
   reply_to_id?: string;
   reply_to_preview?: ReplyPreview;
   reactions?: Record<string, string[]>;
+  expires_at?: string;
+  view_once?: boolean;
+  viewed_at?: string;
 }
 
 export interface TypingUser {
@@ -62,6 +65,7 @@ interface RoomStore {
   participants: Map<string, Participant>;
   revokedSessionTokens: Set<string>;
   messages: Message[];
+  viewOnceContent: Map<string, string>;
   deliveredByMessage: Map<string, Set<string>>;
   typingUsers: Map<string, TypingUser>;
   disconnectTimers: Map<string, NodeJS.Timeout>;
@@ -101,9 +105,12 @@ const ROUTE_ROOM_SETTINGS = /^\/api\/rooms\/([^/]+)\/settings$/;
 const ROUTE_ROOM_MESSAGES = /^\/api\/rooms\/([^/]+)\/messages$/;
 const ROUTE_ROOM_MESSAGE_ID = /^\/api\/rooms\/([^/]+)\/messages\/([^/]+)$/;
 const ROUTE_ROOM_MESSAGE_REACTIONS = /^\/api\/rooms\/([^/]+)\/messages\/([^/]+)\/reactions$/;
+const ROUTE_ROOM_MESSAGE_VIEW = /^\/api\/rooms\/([^/]+)\/messages\/([^/]+)\/view$/;
 const ROUTE_ROOM_REMOVE_PARTICIPANT = /^\/api\/rooms\/([^/]+)\/participants\/([^/]+)\/remove$/;
 const ROUTE_ROOM_LEAVE = /^\/api\/rooms\/([^/]+)\/leave$/;
 const MAX_DISTINCT_REACTIONS_PER_MSG = 50;
+const MIN_MSG_TTL_SECONDS = 10;
+const MAX_MSG_TTL_SECONDS = 3600;
 
 const graphemeSegmenter =
   typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
@@ -146,6 +153,7 @@ const EDIT_RATE_LIMIT = 10;
 const DELETE_MSG_RATE_LIMIT = 10;
 const REACTION_RATE_LIMIT = 20;
 const MODERATION_RATE_LIMIT = 10;
+const VIEW_ONCE_RATE_LIMIT = 15;
 const CREATE_ROOM_WINDOW_MS = 60_000;
 const CREATE_ROOM_LIMIT = 15;
 const JOIN_ROOM_WINDOW_MS = 60_000;
@@ -425,6 +433,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
   const deleteMsgLimiter = new SlidingWindowLimiter(DELETE_MSG_RATE_LIMIT, MUTATION_WINDOW_MS);
   const reactionLimiter = new SlidingWindowLimiter(REACTION_RATE_LIMIT, MUTATION_WINDOW_MS);
   const moderationLimiter = new SlidingWindowLimiter(MODERATION_RATE_LIMIT, MUTATION_WINDOW_MS);
+  const viewOnceLimiter = new SlidingWindowLimiter(VIEW_ONCE_RATE_LIMIT, MUTATION_WINDOW_MS);
   const createRoomLimiter = new SlidingWindowLimiter(CREATE_ROOM_LIMIT, CREATE_ROOM_WINDOW_MS);
   const joinRoomLimiter = new SlidingWindowLimiter(JOIN_ROOM_LIMIT, JOIN_ROOM_WINDOW_MS);
   const passwordFailLimiter = new SlidingWindowLimiter(PASSWORD_FAIL_LIMIT, PASSWORD_FAIL_WINDOW_MS);
@@ -672,17 +681,40 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
     return null;
   }
 
+  function pruneExpiredMessages(store: RoomStore, now = Date.now(), broadcast = true): void {
+    for (const msg of store.messages) {
+      if (!msg.deleted_at && msg.expires_at && Date.parse(msg.expires_at) <= now) {
+        msg.content = '';
+        msg.deleted_at = new Date(now).toISOString();
+        delete msg.reactions;
+        store.viewOnceContent.delete(msg.id);
+        store.deliveredByMessage.delete(msg.id);
+        if (broadcast) {
+          broadcastToRoom(store.room.id, {
+            type: 'MESSAGE_DELETED',
+            roomId: store.room.id,
+            messageId: msg.id,
+            deleted_at: msg.deleted_at,
+          });
+        }
+      }
+    }
+  }
+
   const cleanupTimer = setInterval(() => {
     const now = Date.now();
     for (const [id, store] of rooms) {
       if (isExpired(store.room, now)) {
         destroyRoomInternal(id, true);
-      } else if (pruneTypingUsers(store, now)) {
-        broadcastToRoom(id, {
-          type: 'TYPING',
-          roomId: id,
-          typingUsers: Array.from(store.typingUsers.values()),
-        });
+      } else {
+        pruneExpiredMessages(store, now, true);
+        if (pruneTypingUsers(store, now)) {
+          broadcastToRoom(id, {
+            type: 'TYPING',
+            roomId: id,
+            typingUsers: Array.from(store.typingUsers.values()),
+          });
+        }
       }
     }
     messageLimiter.prune(now);
@@ -690,6 +722,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
     deleteMsgLimiter.prune(now);
     reactionLimiter.prune(now);
     moderationLimiter.prune(now);
+    viewOnceLimiter.prune(now);
     createRoomLimiter.prune(now);
     joinRoomLimiter.prune(now);
     passwordFailLimiter.prune(now);
@@ -1040,6 +1073,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           participants: new Map([[participant.id, participant]]),
           revokedSessionTokens: new Set(),
           messages: [],
+          viewOnceContent: new Map(),
           deliveredByMessage: new Map(),
           typingUsers: new Map(),
           disconnectTimers: new Map(),
@@ -1184,6 +1218,8 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           return true;
         }
 
+        pruneExpiredMessages(store, Date.now(), true);
+
         const since = searchParams.get('since');
         if (since) {
           const sinceMs = Date.parse(since);
@@ -1250,7 +1286,26 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           return true;
         }
 
+        const viewOnce = body.viewOnce === true;
+        let msgExpiresAt: string | undefined;
+        if (body.ttlSeconds !== undefined && body.ttlSeconds !== null) {
+          const ttl = body.ttlSeconds;
+          if (
+            typeof ttl !== 'number' ||
+            !Number.isInteger(ttl) ||
+            ttl < MIN_MSG_TTL_SECONDS ||
+            ttl > MAX_MSG_TTL_SECONDS
+          ) {
+            sendJson(req, res, 400, {
+              error: `Message TTL must be an integer between ${MIN_MSG_TTL_SECONDS} and ${MAX_MSG_TTL_SECONDS} seconds`,
+            });
+            return true;
+          }
+          msgExpiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+        }
+
         const now = new Date();
+        pruneExpiredMessages(store, now.getTime(), true);
         const clientId = typeof body.clientId === 'string' ? sanitizeText(body.clientId, 64) : undefined;
         const replyToId = typeof body.replyToId === 'string' && UUID_RE.test(body.replyToId) ? body.replyToId : undefined;
         let replyPreview: ReplyPreview | undefined;
@@ -1260,29 +1315,41 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
             replyPreview = {
               id: target.id,
               nickname: target.nickname,
-              content: target.deleted_at ? 'This message was deleted' : sliceGraphemes(target.content, 60),
+              content: target.deleted_at
+                ? 'This message was deleted'
+                : target.view_once
+                ? 'One-time message'
+                : sliceGraphemes(target.content, 60),
               ...(target.deleted_at ? { deleted: true } : {}),
             };
           }
         }
-        // Always derive nickname from the verified server-side participant record
+        const msgId = crypto.randomUUID();
+        // Never expose view-once plaintext on the Message object or broadcasts
         const message: Message = {
-          id: crypto.randomUUID(),
+          id: msgId,
           room_id: roomId,
           participant_id: participant.id,
           nickname: participant.nickname,
-          content,
+          content: viewOnce ? '' : content,
           created_at: now.toISOString(),
           status: 'sent',
           ...(clientId ? { client_id: clientId } : {}),
           ...(replyPreview ? { reply_to_id: replyPreview.id, reply_to_preview: replyPreview } : {}),
+          ...(msgExpiresAt ? { expires_at: msgExpiresAt } : {}),
+          ...(viewOnce ? { view_once: true } : {}),
         };
+
+        if (viewOnce) {
+          store.viewOnceContent.set(msgId, content);
+        }
 
         store.messages.push(message);
         if (store.messages.length > maxMessagesPerRoom) {
           const evicted = store.messages.splice(0, store.messages.length - maxMessagesPerRoom);
           for (const m of evicted) {
             store.deliveredByMessage.delete(m.id);
+            store.viewOnceContent.delete(m.id);
           }
         }
         store.room.last_activity_at = now.toISOString();
@@ -1329,8 +1396,8 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           sendJson(req, res, 403, { error: 'You can only edit your own messages' });
           return true;
         }
-        if (msg.deleted_at) {
-          sendJson(req, res, 400, { error: 'Cannot edit a deleted message' });
+        if (msg.deleted_at || msg.view_once) {
+          sendJson(req, res, 400, { error: 'Cannot edit this message' });
           return true;
         }
         const content = sanitizeText(body.content, 2000);
@@ -1382,8 +1449,66 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         msg.content = '';
         msg.deleted_at = new Date().toISOString();
         delete msg.reactions;
+        store.viewOnceContent.delete(msg.id);
         broadcastToRoom(roomId, { type: 'MESSAGE_DELETED', roomId, messageId: msg.id, deleted_at: msg.deleted_at });
         sendJson(req, res, 200, { success: true, messageId: msg.id, deleted_at: msg.deleted_at });
+        return true;
+      }
+
+      // ATOMIC ONE-TIME-VIEW REVEAL: POST /api/rooms/:roomId/messages/:messageId/view
+      const viewMatch = req.method === 'POST' ? pathname.match(ROUTE_ROOM_MESSAGE_VIEW) : null;
+      if (viewMatch) {
+        const [, roomId, messageId] = viewMatch;
+        if (!UUID_RE.test(roomId) || !UUID_RE.test(messageId)) {
+          sendJson(req, res, 404, { error: 'Message not found' });
+          return true;
+        }
+        const store = rooms.get(roomId);
+        if (!store || isExpired(store.room)) {
+          if (store) destroyRoomInternal(roomId, true);
+          sendJson(req, res, 404, { error: 'Room expired or not found' });
+          return true;
+        }
+        pruneExpiredMessages(store, Date.now(), true);
+        const caller = verifyRoomSession(store, getHeaderToken(req));
+        if (!caller) {
+          sendJson(req, res, 401, { error: 'Valid room session token required' });
+          return true;
+        }
+        const clientIp = getClientIp(req, trustProxy);
+        if (!viewOnceLimiter.allow(caller.id) || !viewOnceLimiter.allow(`ip:${clientIp}`)) {
+          sendJson(req, res, 429, { error: 'Too many view requests. Please wait a moment.' });
+          return true;
+        }
+        const msg = store.messages.find((m) => m.id === messageId);
+        if (!msg || !msg.view_once) {
+          sendJson(req, res, 404, { error: 'One-time message not found' });
+          return true;
+        }
+        if (msg.participant_id === caller.id) {
+          sendJson(req, res, 403, { error: 'Sender cannot consume their own one-time message' });
+          return true;
+        }
+        // Atomic synchronous consume: zero awaits between check, read, and delete
+        const secret = store.viewOnceContent.get(messageId);
+        if (!secret || msg.viewed_at || msg.deleted_at) {
+          sendJson(req, res, 410, { error: 'This one-time message has already been viewed or expired' });
+          return true;
+        }
+        const nowIso = new Date().toISOString();
+        store.viewOnceContent.delete(messageId);
+        msg.viewed_at = nowIso;
+        msg.deleted_at = nowIso;
+        msg.content = '';
+        delete msg.reactions;
+
+        broadcastToRoom(roomId, {
+          type: 'MESSAGE_VIEWED',
+          roomId,
+          messageId: msg.id,
+          viewed_at: nowIso,
+        });
+        sendJson(req, res, 200, { messageId: msg.id, content: secret, viewed_at: nowIso });
         return true;
       }
 
@@ -1419,9 +1544,14 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           sendJson(req, res, 400, { error: 'Invalid Unicode emoji reaction' });
           return true;
         }
+        pruneExpiredMessages(store, Date.now(), true);
         const msg = store.messages.find((m) => m.id === messageId);
-        if (!msg || msg.deleted_at) {
+        if (!msg || msg.deleted_at || msg.viewed_at) {
           sendJson(req, res, 404, { error: 'Message not found or deleted' });
+          return true;
+        }
+        if (msg.view_once) {
+          sendJson(req, res, 400, { error: 'Reactions are not supported on one-time messages' });
           return true;
         }
         const key = emoji.trim();

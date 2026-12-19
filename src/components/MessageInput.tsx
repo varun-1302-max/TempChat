@@ -7,7 +7,7 @@ const EmojiPicker = lazy(() =>
 );
 
 interface MessageInputProps {
-  onSendMessage: (content: string) => Promise<void>;
+  onSendMessage: (content: string, options?: { ttlSeconds?: number; viewOnce?: boolean }) => Promise<void>;
   onSaveEdit?: (messageId: string, content: string) => Promise<void>;
   onTypingChange: (isTyping: boolean) => void;
   replyingTo?: Message | null;
@@ -16,6 +16,15 @@ interface MessageInputProps {
   onCancelEdit?: () => void;
   disabled?: boolean;
 }
+
+const TTL_OPTIONS = [
+  { label: 'Off', seconds: undefined },
+  { label: '10s', seconds: 10 },
+  { label: '30s', seconds: 30 },
+  { label: '1m', seconds: 60 },
+  { label: '5m', seconds: 300 },
+  { label: '1h', seconds: 3600 },
+] as const;
 
 export const MessageInput: React.FC<MessageInputProps> = React.memo(({
   onSendMessage,
@@ -31,6 +40,9 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
   const [isSending, setIsSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [ttlSeconds, setTtlSeconds] = useState<number | undefined>(undefined);
+  const [viewOnce, setViewOnce] = useState(false);
+  const [showTimerMenu, setShowTimerMenu] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const typingTimeoutRef = useRef<number | null>(null);
   const lastTypingEmitRef = useRef<number>(0);
@@ -101,8 +113,12 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
         setContent('');
         onCancelEdit?.();
       } else {
-        await onSendMessage(trimmed);
+        await onSendMessage(trimmed, {
+          ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+          ...(viewOnce ? { viewOnce: true } : {}),
+        });
         setContent('');
+        setViewOnce(false);
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to send message');
@@ -203,9 +219,33 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
         </div>
       )}
 
+      {/* Disappearing TTL menu */}
+      {showTimerMenu && !editingMessage && (
+        <div className="mb-2 px-2 py-1.5 rounded-xl bg-surface-container flex items-center gap-1 flex-wrap text-xs animate-fade-in">
+          <span className="text-[11px] text-on-surface-variant font-medium mr-1">Auto-delete:</span>
+          {TTL_OPTIONS.map((opt) => (
+            <button
+              key={opt.label}
+              type="button"
+              onClick={() => {
+                setTtlSeconds(opt.seconds);
+                setShowTimerMenu(false);
+              }}
+              className={`px-2 py-0.5 rounded-full text-[11px] font-semibold transition-colors ${
+                ttlSeconds === opt.seconds
+                  ? 'bg-primary text-white'
+                  : 'bg-surface text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Main Composer Bar */}
       <form
-        className="flex items-end gap-2 max-w-4xl mx-auto w-full"
+        className="flex items-end gap-1.5 sm:gap-2 max-w-4xl mx-auto w-full"
         onSubmit={(e) => {
           e.preventDefault();
           void handleSend();
@@ -221,6 +261,47 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
         >
           <span className="material-symbols-outlined text-[22px]">sentiment_satisfied</span>
         </button>
+
+        {/* Disappearing Timer Button */}
+        {!editingMessage && (
+          <button
+            type="button"
+            onClick={() => setShowTimerMenu((prev) => !prev)}
+            className={`h-9 rounded-full flex items-center justify-center gap-0.5 px-1.5 transition-colors flex-shrink-0 ${
+              ttlSeconds !== undefined
+                ? 'bg-primary/15 text-primary'
+                : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container'
+            }`}
+            title="Disappearing message timer"
+            aria-label="Disappearing message timer"
+          >
+            <span className="material-symbols-outlined text-[19px]">timer</span>
+            {ttlSeconds !== undefined && (
+              <span className="text-[10px] font-bold font-mono">
+                {TTL_OPTIONS.find((o) => o.seconds === ttlSeconds)?.label}
+              </span>
+            )}
+          </button>
+        )}
+
+        {/* One-Time View Toggle */}
+        {!editingMessage && (
+          <button
+            type="button"
+            onClick={() => setViewOnce((prev) => !prev)}
+            className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors flex-shrink-0 ${
+              viewOnce
+                ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
+                : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container'
+            }`}
+            title={viewOnce ? 'One-time view enabled' : 'Send as one-time-view message'}
+            aria-label="Toggle one-time-view message"
+          >
+            <span className="material-symbols-outlined text-[19px]">
+              {viewOnce ? 'visibility_off' : 'looks_one'}
+            </span>
+          </button>
+        )}
 
         {/* Rounded Auto-Growing Textarea Pill */}
         <div className="flex-1 bg-[#f0f2f5] dark:bg-[#262626] rounded-3xl px-4 py-2 flex items-center focus-within:ring-2 focus-within:ring-primary/40 transition-all">

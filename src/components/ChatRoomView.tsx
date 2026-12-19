@@ -170,6 +170,7 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [editingMessage, setEditingMessage] = useState<Message | null>(null);
+  const [revealedViewOnce, setRevealedViewOnce] = useState<Record<string, string>>({});
   const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
   const hasExpiredRef = useRef(false);
 
@@ -186,6 +187,26 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
     setIsExpired(true);
     onRoomExpired();
   }, [onRoomExpired]);
+
+  const hasExpiringMessages = messages.some((m) => !m.deleted_at && Boolean(m.expires_at));
+  useEffect(() => {
+    if (!hasExpiringMessages) return;
+    const interval = setInterval(() => {
+      const now = Date.now();
+      setMessages((prev) => {
+        let changed = false;
+        const next = prev.map((m) => {
+          if (!m.deleted_at && m.expires_at && Date.parse(m.expires_at) <= now) {
+            changed = true;
+            return { ...m, content: '', deleted_at: new Date(now).toISOString(), reactions: undefined };
+          }
+          return m;
+        });
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [hasExpiringMessages]);
 
   const hasTypingUsers = typingUsers.length > 0;
   useEffect(() => {
@@ -281,10 +302,25 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
         setMessages((prev) => mergeSortedMessages(prev, [updated]));
       },
       onMessageDeleted: (messageId, deletedAt) => {
+        setRevealedViewOnce((prev) => {
+          if (!(messageId in prev)) return prev;
+          const next = { ...prev };
+          delete next[messageId];
+          return next;
+        });
         setMessages((prev) =>
           prev.map((m) =>
             m.id === messageId
               ? { ...m, content: '', deleted_at: deletedAt, reactions: undefined }
+              : m
+          )
+        );
+      },
+      onMessageViewed: (messageId, viewedAt) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? { ...m, content: '', viewed_at: viewedAt, deleted_at: viewedAt, reactions: undefined }
               : m
           )
         );
@@ -331,7 +367,12 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
   }, [room, participant, triggerExpired, onRoomExpired, onRoomRemoved, reconnectNonce]);
 
   const sendWithOptimistic = useCallback(
-    async (content: string, existingClientId?: string, replyToId?: string) => {
+    async (
+      content: string,
+      existingClientId?: string,
+      replyToId?: string,
+      sendOpts?: { ttlSeconds?: number; viewOnce?: boolean }
+    ) => {
       const clientId = existingClientId || generateUuid();
       const tempId = `temp-${clientId}`;
       const replyTarget = replyToId ? messages.find((m) => m.id === replyToId) : undefined;
@@ -341,16 +382,17 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
         room_id: room.id,
         participant_id: participant.id,
         nickname: participant.nickname,
-        content,
+        content: sendOpts?.viewOnce ? '' : content,
         created_at: new Date().toISOString(),
         status: 'sending',
+        ...(sendOpts?.viewOnce ? { view_once: true } : {}),
         ...(replyTarget
           ? {
               reply_to_id: replyTarget.id,
               reply_to_preview: {
                 id: replyTarget.id,
                 nickname: replyTarget.nickname,
-                content: replyTarget.content.slice(0, 60),
+                content: replyTarget.view_once ? 'One-time message' : replyTarget.content.slice(0, 60),
               },
             }
           : {}),
@@ -367,7 +409,7 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
       });
 
       try {
-        const msg = await ChatService.sendMessage(room, participant, content, clientId, replyToId);
+        const msg = await ChatService.sendMessage(room, participant, content, clientId, replyToId, sendOpts);
         sounds.playSent();
         setMessages((prev) =>
           mergeSortedMessages(prev, [{ ...msg, client_id: clientId, status: msg.status || 'sent' }])
@@ -385,13 +427,41 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
   );
 
   const handleSendMessage = useCallback(
-    async (content: string) => {
+    async (content: string, options?: { ttlSeconds?: number; viewOnce?: boolean }) => {
       const replyId = replyingTo?.id;
       setReplyingTo(null);
-      await sendWithOptimistic(content, undefined, replyId);
+      await sendWithOptimistic(content, undefined, replyId, options);
     },
     [sendWithOptimistic, replyingTo]
   );
+
+  const handleRevealViewOnce = useCallback(
+    async (msg: Message) => {
+      try {
+        const res = await ChatService.revealViewOnceMessage(room, participant, msg.id);
+        setRevealedViewOnce((prev) => ({ ...prev, [msg.id]: res.content }));
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msg.id
+              ? { ...m, content: '', viewed_at: res.viewed_at, deleted_at: res.viewed_at, reactions: undefined }
+              : m
+          )
+        );
+      } catch (err: any) {
+        showToast(err?.message || 'This one-time message is no longer available');
+      }
+    },
+    [room, participant, showToast]
+  );
+
+  const handleHideViewOnce = useCallback((messageId: string) => {
+    setRevealedViewOnce((prev) => {
+      if (!(messageId in prev)) return prev;
+      const next = { ...prev };
+      delete next[messageId];
+      return next;
+    });
+  }, []);
 
   const handleSaveEdit = useCallback(
     async (messageId: string, content: string) => {
@@ -784,6 +854,9 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
           hasMoreHistory={hasMoreHistory}
           isLoadingMore={isLoadingMore}
           searchQuery={searchQuery}
+          revealedViewOnce={revealedViewOnce}
+          onRevealViewOnce={handleRevealViewOnce}
+          onHideViewOnce={handleHideViewOnce}
           onLoadMore={handleLoadMore}
           onRetryLoadHistory={loadHistory}
           onRetryMessage={handleRetryMessage}

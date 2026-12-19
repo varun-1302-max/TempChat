@@ -51,6 +51,16 @@ export interface Message {
   reply_to_id?: string;
   reply_to_preview?: ReplyPreview;
   reactions?: Record<string, string[]>;
+  expires_at?: string;
+  view_once?: boolean;
+  viewed_at?: string;
+}
+
+export interface SendMessageOptions {
+  clientId?: string;
+  replyToId?: string;
+  ttlSeconds?: number;
+  viewOnce?: boolean;
 }
 
 export interface ExpirationOption {

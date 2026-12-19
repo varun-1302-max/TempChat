@@ -17,6 +17,7 @@ export interface RoomSubscriptionCallbacks {
   onMessageDelivered?: (messageId: string) => void;
   onMessageUpdated?: (message: Message) => void;
   onMessageDeleted?: (messageId: string, deletedAt: string) => void;
+  onMessageViewed?: (messageId: string, viewedAt: string) => void;
   onParticipantsUpdate: (participants: { id: string; nickname: string; online?: boolean }[]) => void;
   onSystemEvent: (text: string) => void;
   onTyping: (typingUsers: TypingUser[]) => void;
@@ -182,6 +183,16 @@ function setLocalData<T>(key: string, data: T[]): void {
   }
 }
 
+const localViewOnceSecrets = new Map<string, { roomId: string; content: string }>();
+
+function clearLocalViewOnceSecretsForRoom(roomId: string): void {
+  for (const [msgId, entry] of localViewOnceSecrets) {
+    if (entry.roomId === roomId) {
+      localViewOnceSecrets.delete(msgId);
+    }
+  }
+}
+
 function cleanupLocalExpired(): void {
   const now = new Date().toISOString();
   const rooms = getLocalData<Room>(LOCAL_ROOMS_KEY);
@@ -201,6 +212,7 @@ function cleanupLocalExpired(): void {
     const secrets = getLocalSecrets();
     let secretsChanged = false;
     for (const id of expiredRoomIds) {
+      clearLocalViewOnceSecretsForRoom(id);
       if (id in secrets) {
         delete secrets[id];
         secretsChanged = true;
@@ -248,6 +260,8 @@ if (localBroadcastChannel) {
       listeners.forEach((e) => e.callbacks.onMessageUpdated?.(data.message));
     } else if (data.type === 'MESSAGE_DELETED' && data.messageId) {
       listeners.forEach((e) => e.callbacks.onMessageDeleted?.(data.messageId, data.deleted_at || new Date().toISOString()));
+    } else if (data.type === 'MESSAGE_VIEWED' && data.messageId) {
+      listeners.forEach((e) => e.callbacks.onMessageViewed?.(data.messageId, data.viewed_at || new Date().toISOString()));
     } else if (data.type === 'SYSTEM' && data.text) {
       listeners.forEach((e) => e.callbacks.onSystemEvent(data.text));
     } else if (data.type === 'PARTICIPANTS' && data.participants) {
@@ -792,7 +806,8 @@ export class ChatService {
     participant: Participant,
     content: string,
     clientId?: string,
-    replyToId?: string
+    replyToId?: string,
+    options?: { ttlSeconds?: number; viewOnce?: boolean }
   ): Promise<Message> {
     const cleanContent = sanitizeMessage(content);
     if (!cleanContent) {
@@ -839,6 +854,8 @@ export class ChatService {
       return data as Message;
     }
 
+    const viewOnce = options?.viewOnce === true;
+    const ttlSeconds = options?.ttlSeconds;
     // 2. BUILT-IN BACKEND SERVER (never fall back to localStorage on server rejection)
     const serverRes = await fetchServer<Message>(
       `/api/rooms/${encodeURIComponent(room.id)}/messages`,
@@ -849,6 +866,8 @@ export class ChatService {
           content: cleanContent,
           ...(clientId ? { clientId } : {}),
           ...(replyToId ? { replyToId } : {}),
+          ...(typeof ttlSeconds === 'number' ? { ttlSeconds } : {}),
+          ...(viewOnce ? { viewOnce: true } : {}),
         }),
       },
       participant.session_token
@@ -872,27 +891,41 @@ export class ChatService {
     // 3. OFFLINE / NODE TEST FALLBACK
     const messages = getLocalData<Message>(LOCAL_MESSAGES_KEY);
     const replyTarget = replyToId ? messages.find((m) => m.room_id === room.id && m.id === replyToId) : undefined;
+    const msgId = generateUuid();
+    const expiresAt = typeof ttlSeconds === 'number' && ttlSeconds >= 10 && ttlSeconds <= 3600
+      ? new Date(Date.now() + ttlSeconds * 1000).toISOString()
+      : undefined;
     const newMsg: Message = {
-      id: generateUuid(),
+      id: msgId,
       room_id: room.id,
       participant_id: participant.id,
       nickname: participant.nickname,
-      content: cleanContent,
+      content: viewOnce ? '' : cleanContent,
       created_at: now.toISOString(),
       status: 'sent',
       ...(clientId ? { client_id: clientId } : {}),
+      ...(expiresAt ? { expires_at: expiresAt } : {}),
+      ...(viewOnce ? { view_once: true } : {}),
       ...(replyTarget
         ? {
             reply_to_id: replyTarget.id,
             reply_to_preview: {
               id: replyTarget.id,
               nickname: replyTarget.nickname,
-              content: replyTarget.deleted_at ? 'This message was deleted' : sliceGraphemes(replyTarget.content, 60),
+              content: replyTarget.deleted_at
+                ? 'This message was deleted'
+                : replyTarget.view_once
+                ? 'One-time message'
+                : sliceGraphemes(replyTarget.content, 60),
               ...(replyTarget.deleted_at ? { deleted: true } : {}),
             },
           }
         : {}),
     };
+
+    if (viewOnce) {
+      localViewOnceSecrets.set(msgId, { roomId: room.id, content: cleanContent });
+    }
 
     messages.push(newMsg);
     setLocalData(LOCAL_MESSAGES_KEY, messages);
@@ -1168,6 +1201,8 @@ export class ChatService {
               callbacks.onMessageUpdated?.(data.message as Message);
             } else if (data.type === 'MESSAGE_DELETED' && data.messageId) {
               callbacks.onMessageDeleted?.(data.messageId, data.deleted_at || new Date().toISOString());
+            } else if (data.type === 'MESSAGE_VIEWED' && data.messageId) {
+              callbacks.onMessageViewed?.(data.messageId, data.viewed_at || new Date().toISOString());
             } else if (data.type === 'SYSTEM' && data.text) {
               callbacks.onSystemEvent(data.text);
             } else if (data.type === 'PARTICIPANTS' && data.participants) {
@@ -1428,6 +1463,61 @@ export class ChatService {
       localBroadcastChannel.postMessage({ roomId: room.id, type: 'MESSAGE_UPDATED', message: msg });
     }
     return msg;
+  }
+
+  /**
+   * Atomically reveal a one-time-view message (sender cannot consume own message)
+   */
+  static async revealViewOnceMessage(
+    room: Room,
+    caller: Participant,
+    messageId: string
+  ): Promise<{ messageId: string; content: string; viewed_at: string }> {
+    const serverRes = await fetchServer<{ messageId: string; content: string; viewed_at: string }>(
+      `/api/rooms/${encodeURIComponent(room.id)}/messages/${encodeURIComponent(messageId)}/view`,
+      { method: 'POST' },
+      caller.session_token
+    );
+
+    if (serverRes.reachable) {
+      if (!serverRes.ok || !serverRes.data?.messageId) {
+        throw new Error(serverRes.error || 'One-time message already viewed or expired');
+      }
+      return serverRes.data;
+    }
+
+    if (serverBackedRooms.has(room.id)) {
+      throw new Error('Unable to reach server.');
+    }
+
+    const messages = getLocalData<Message>(LOCAL_MESSAGES_KEY);
+    const msg = messages.find((m) => m.room_id === room.id && m.id === messageId);
+    if (!msg || !msg.view_once) throw new Error('One-time message not found');
+    if (msg.participant_id === caller.id) {
+      throw new Error('Sender cannot consume their own one-time message');
+    }
+    const secretEntry = localViewOnceSecrets.get(messageId);
+    if (!secretEntry || secretEntry.roomId !== room.id || msg.viewed_at || msg.deleted_at) {
+      throw new Error('This one-time message has already been viewed or expired');
+    }
+    const secret = secretEntry.content;
+    const nowIso = new Date().toISOString();
+    localViewOnceSecrets.delete(messageId);
+    msg.viewed_at = nowIso;
+    msg.deleted_at = nowIso;
+    msg.content = '';
+    delete msg.reactions;
+    setLocalData(LOCAL_MESSAGES_KEY, messages);
+
+    if (localBroadcastChannel) {
+      localBroadcastChannel.postMessage({
+        roomId: room.id,
+        type: 'MESSAGE_VIEWED',
+        messageId: msg.id,
+        viewed_at: nowIso,
+      });
+    }
+    return { messageId: msg.id, content: secret, viewed_at: nowIso };
   }
 
   /**
@@ -1777,6 +1867,7 @@ export class ChatService {
       delete secrets[room.id];
       setLocalSecrets(secrets);
     }
+    clearLocalViewOnceSecretsForRoom(room.id);
     activeLocalTyping.delete(room.id);
 
     if (localBroadcastChannel) {

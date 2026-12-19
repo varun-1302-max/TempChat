@@ -387,6 +387,57 @@ async function runTests() {
 
   await ChatService.destroyRoom(pwRoom, pwOwner.session_token);
 
+  // Slice 3C local fallback: one-time-view atomic reveal
+  const voOwnerTab = new StorageMock();
+  const voGuestTab = new StorageMock();
+  currentTabSessionStorage = voOwnerTab;
+  const { room: voRoom, participant: voOwner } = await ChatService.createRoom('VoOwner', 10);
+  const voSent = await ChatService.sendMessage(voRoom, voOwner, 'One-time local secret', undefined, undefined, { viewOnce: true });
+  assert(voSent.view_once === true && voSent.content === '', 'Local view-once hides plaintext from stored message');
+  const rawStoredMsgs = localStorage.getItem('tempchat_local_messages') || '';
+  const rawStoredSecrets = localStorage.getItem('tempchat_local_room_secrets') || '';
+  assert(
+    !rawStoredMsgs.includes('One-time local secret') && !rawStoredSecrets.includes('One-time local secret'),
+    'Local view-once plaintext is never persisted to localStorage'
+  );
+  currentTabSessionStorage = voGuestTab;
+  const { participant: voGuest } = await ChatService.joinRoom(voRoom.room_token, 'VoGuest');
+  let senderBlocked = false;
+  try {
+    await ChatService.revealViewOnceMessage(voRoom, voOwner, voSent.id);
+  } catch {
+    senderBlocked = true;
+  }
+  assert(senderBlocked, 'Local view-once blocks sender from consuming own message');
+  const firstReveal = await ChatService.revealViewOnceMessage(voRoom, voGuest, voSent.id);
+  assert(firstReveal.content === 'One-time local secret', 'Local view-once returns plaintext once to recipient');
+  let secondBlocked = false;
+  try {
+    await ChatService.revealViewOnceMessage(voRoom, voGuest, voSent.id);
+  } catch {
+    secondBlocked = true;
+  }
+  assert(secondBlocked, 'Local view-once rejects second reveal');
+
+  // Verify destroyRoom clears unviewed localViewOnceSecrets for that room
+  currentTabSessionStorage = voOwnerTab;
+  const voUnviewed = await ChatService.sendMessage(voRoom, voOwner, 'Destroy-me secret', undefined, undefined, { viewOnce: true });
+  await ChatService.destroyRoom(voRoom, voOwner.session_token);
+  const localRoomsAfterDestroy = JSON.parse(localStorage.getItem('tempchat_local_rooms') || '[]');
+  const localMsgsAfterDestroy = JSON.parse(localStorage.getItem('tempchat_local_messages') || '[]');
+  assert(
+    !localRoomsAfterDestroy.some((r: any) => r.id === voRoom.id) &&
+      !localMsgsAfterDestroy.some((m: any) => m.id === voUnviewed.id),
+    'Local destroyRoom cleans up unviewed view-once message and room records'
+  );
+  let destroyedRevealBlocked = false;
+  try {
+    await ChatService.revealViewOnceMessage(voRoom, voGuest, voUnviewed.id);
+  } catch {
+    destroyedRevealBlocked = true;
+  }
+  assert(destroyedRevealBlocked, 'Destroyed local room view-once secret cannot be revealed');
+
   // Server 403 and network failure preserve local sessionStorage state
   const origWindowLocation = (globalThis as any).location;
   const origFetchForDestroy = globalThis.fetch;

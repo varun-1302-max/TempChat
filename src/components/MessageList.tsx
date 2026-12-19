@@ -14,6 +14,9 @@ interface MessageListProps {
   hasMoreHistory?: boolean;
   isLoadingMore?: boolean;
   searchQuery?: string;
+  revealedViewOnce?: Record<string, string>;
+  onRevealViewOnce?: (msg: Message) => void;
+  onHideViewOnce?: (messageId: string) => void;
   onLoadMore?: () => void;
   onRetryLoadHistory?: () => void;
   onRetryMessage?: (msg: Message) => void;
@@ -92,6 +95,9 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
   hasMoreHistory = false,
   isLoadingMore = false,
   searchQuery = '',
+  revealedViewOnce = {},
+  onRevealViewOnce,
+  onHideViewOnce,
   onLoadMore,
   onRetryLoadHistory,
   onRetryMessage,
@@ -207,7 +213,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
   };
 
   const renderActions = (msg: Message, isSelf: boolean) => {
-    if (msg.is_system || msg.deleted_at || msg.status === 'sending' || msg.status === 'failed') {
+    if (msg.is_system || msg.deleted_at || msg.view_once || msg.status === 'sending' || msg.status === 'failed') {
       return null;
     }
     const isOpen = activeActionMsgId === msg.id || reactPickerMsgId === msg.id;
@@ -493,11 +499,22 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                         </div>
                       )}
                       <p className="font-emoji text-sm sm:text-[15px] leading-relaxed whitespace-pre-wrap">
-                        {isDeleted ? 'This message was deleted' : msg.content}
+                        {msg.view_once
+                          ? msg.viewed_at || isDeleted
+                            ? 'One-time message viewed'
+                            : 'One-time message sent'
+                          : isDeleted
+                          ? 'This message was deleted'
+                          : msg.content}
                       </p>
                     </div>
                     {renderReactions(msg, true)}
                     <div className="flex items-center gap-1 mt-1 pr-1 text-[11px] text-on-surface-variant">
+                      {msg.expires_at && !isDeleted && (
+                        <span className="material-symbols-outlined text-[13px] text-amber-500" title={`Disappears at ${formatFullTimestamp(msg.expires_at)}`}>
+                          timer
+                        </span>
+                      )}
                       {msg.edited_at && !isDeleted && (
                         <span className="text-[10px] opacity-80">edited</span>
                       )}
@@ -584,12 +601,53 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                           <span className="font-emoji opacity-80 break-words">{msg.reply_to_preview.content}</span>
                         </div>
                       )}
-                      <p className="font-emoji text-sm sm:text-[15px] leading-relaxed whitespace-pre-wrap">
-                        {isDeleted ? 'This message was deleted' : msg.content}
-                      </p>
+                      {msg.view_once ? (
+                        revealedViewOnce[msg.id] ? (
+                          <div className="flex flex-col gap-1.5">
+                            <p className="font-emoji text-sm sm:text-[15px] leading-relaxed whitespace-pre-wrap">
+                              {revealedViewOnce[msg.id]}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onHideViewOnce?.(msg.id);
+                              }}
+                              className="self-start text-[10px] font-semibold text-amber-600 dark:text-amber-400 underline"
+                            >
+                              Hide (consumed)
+                            </button>
+                          </div>
+                        ) : msg.viewed_at || isDeleted ? (
+                          <p className="text-sm italic text-on-surface-variant">
+                            One-time message viewed
+                          </p>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRevealViewOnce?.(msg);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-700 dark:text-amber-300 text-xs font-semibold hover:bg-amber-500/30 transition-colors"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">looks_one</span>
+                            <span>Tap to view once</span>
+                          </button>
+                        )
+                      ) : (
+                        <p className="font-emoji text-sm sm:text-[15px] leading-relaxed whitespace-pre-wrap">
+                          {isDeleted ? 'This message was deleted' : msg.content}
+                        </p>
+                      )}
                     </div>
                     {renderReactions(msg, false)}
                     <div className="flex items-center gap-1 mt-1 ml-1 text-[11px] text-on-surface-variant">
+                      {msg.expires_at && !isDeleted && (
+                        <span className="material-symbols-outlined text-[13px] text-amber-500" title={`Disappears at ${formatFullTimestamp(msg.expires_at)}`}>
+                          timer
+                        </span>
+                      )}
                       <span title={formatFullTimestamp(msg.created_at)}>{formatTime(msg.created_at)}</span>
                       {msg.edited_at && !isDeleted && (
                         <span className="text-[10px] opacity-80">edited</span>
