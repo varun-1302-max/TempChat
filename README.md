@@ -1,82 +1,136 @@
-# TempChat — Ephemeral Real-Time Private Messaging
+# TempChat
 
-> **"Chat privately. Leave no history."**
+> **Ephemeral, privacy-focused real-time messaging built with React, TypeScript, Node.js, WebSockets, and PostgreSQL.**
 
-TempChat is a modern, privacy-first temporary messaging web platform. Users can instantly generate a disposable private chat room without creating an account. The room produces a unique, cryptographically random shareable link/code. Anyone with the link can join and chat in real time. When the room reaches its expiration or is closed, all messages and session records are permanently deleted.
-
----
-
-## 🚀 Key Features
-
-* **Zero Accounts & Zero Footprint**: No emails, passwords, phone numbers, or user profiles stored.
-* **Cryptographically Unpredictable Room Codes**: Secure non-sequential identifiers (e.g. `tc-a4b2-9x1z`).
-* **Configurable Expiration**: Choose between **10 minutes**, **1 hour**, **6 hours**, or **24 hours** lifetimes.
-* **Live Self-Destruct Countdown**: Real-time countdown timer with urgency styling and automatic cleanup.
-* **Real-Time Multi-Tab & Multi-Client Sync**: Messages, participants, system join/leave events, and typing status stream in sub-second latency.
-* **Dual Realtime Engine**:
-  1. **Supabase Cloud Engine**: PostgreSQL with Row Level Security (RLS), Supabase Realtime publication & presence.
-  2. **Zero-Config Local Multi-Tab Engine**: Uses the native Web standard `BroadcastChannel` API and cross-tab storage for instantaneous testing across browser tabs/windows without credentials.
-* **Security & Hardening**:
-  * Row Level Security (RLS) on `rooms`, `participants`, and `messages`.
-  * Cascading deletes (`ON DELETE CASCADE`) ensuring no orphan records remain.
-  * Anti-spam rate limiter (5 messages / 3s).
-  * HTML sanitization preventing XSS attacks.
-  * Participant session tokens preventing identity spoofing.
-* **Shareable QR Code & One-Click Link Copying**: Built-in SVG QR code generator for rapid mobile device pairing.
-* **Subtle Audio Feedback**: Synthesized Web Audio API sound cues for sent/received messages and joins (with mute toggle).
-* **Responsive Dark & Light Mode**: Tailored for both desktop and mobile viewports.
+TempChat lets users spin up disposable private chat rooms with no accounts or sign-ups. Share a cryptographically random room code (`tc-xxxx-xxxx`) or locally generated QR code, chat in real time across devices, and let rooms and messages self-destruct automatically.
 
 ---
 
-## 🛠️ Tech Stack
+## Key Features
 
-* **Frontend**: React 19, TypeScript, Tailwind CSS, Lucide Icons, Vite
-* **Database & Realtime**: Supabase (PostgreSQL, Realtime, Presence, Stored Procedures, RLS)
-* **Testing**: Automated end-to-end multi-client test suite (`scripts/verify-tempchat.ts`)
+- **Zero accounts:** Create or join rooms instantly with a display nickname and room code.
+- **Real-time messaging:** Authenticated WebSocket transport with optimistic sends, real `DELIVERED` receipts, typing indicators, online/away presence, exponential-backoff reconnect, and `?since=` catch-up.
+- **Rich messaging experience:** Replies with masked previews, author-only message editing and tombstone deletion, full Unicode emoji picker (`emojibase-data` lazy-loaded), grapheme-safe reactions, in-room search, and deterministic `(created_at, id)` cursor pagination.
+- **Room privacy & moderation controls:**
+  - Server-enforced room ownership with deterministic ownership transfer on owner exit.
+  - Owner-only room destruction and participant removal (immediate session revocation + WS close `4003`).
+  - Optional room passwords (`crypto.scrypt` with per-room random salt and concurrency-capped brute-force protection).
+  - Invite-only room locking (`is_locked`) and custom room durations (`1–1440` minutes).
+  - Burn-on-exit when the last active participant leaves.
+- **Ephemeral messaging:**
+  - Disappearing messages with server-authoritative TTLs (`10–3600` seconds).
+  - One-time-view messages with atomic single-consumer semantics and AES-256-GCM encryption at rest in PostgreSQL mode.
+- **Privacy-preserving QR codes:** Generated locally as inline SVG data URIs (room invite URLs are never sent to third-party QR services).
+- **Dual persistence modes:** Runs out-of-the-box in **in-memory mode** for local dev/demos, or durably via **Supabase PostgreSQL** through server-only `service_role` RPCs.
 
 ---
 
-## ⚡ Quick Start
+## Tech Stack
 
-### 1. Start Dev Server
+- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS, Lucide Icons, `qrcode`, `emojibase-data`
+- **Backend:** Node.js HTTP + `ws` WebSockets, shared `server/core.ts` & `server/repository.ts`
+- **Database (optional durable mode):** Supabase PostgreSQL (`@supabase/supabase-js` server-side only, 17 `service_role`-only `SECURITY DEFINER` RPCs)
+- **Testing:** Custom E2E, production server, repository contract, Supabase adapter, and real PostgreSQL 16 integration suites
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+  Client["React + Vite Client"] -- "REST (X-Session-Token) & WS AUTH" --> Node["Node.js Server (server/core.ts)"]
+  Node --> Repo["TempChatRepository (server/repository.ts)"]
+  Repo -- "Mode 1 (default)" --> Mem["InMemoryRepository"]
+  Repo -- "Mode 2 (env configured)" --> PG["PostgresRepository (@supabase/supabase-js)"]
+  PG -- "service_role RPCs (TLS)" --> DB["Supabase PostgreSQL (17 tc_srv_* RPCs)"]
+```
+
+See [docs/architecture.md](docs/architecture.md) for the complete architecture, message lifecycle, and pagination design, and [docs/security.md](docs/security.md) for threat assumptions and security controls.
+
+---
+
+## Local Development
+
 ```bash
 npm install
 npm run dev
 ```
-Open [http://localhost:5173](http://localhost:5173) in your browser.
 
-### 2. Multi-Tab Testing (Out of the Box)
-1. Open [http://localhost:5173](http://localhost:5173) in **Tab 1**.
-2. Enter nickname "Alice", select an expiration (e.g. 10 Minutes), and click **Create Chat**.
-3. Click **Copy Invite Link** (or copy the room code `tc-xxxx-xxxx`).
-4. Open **Tab 2** with the invite link.
-5. Enter nickname "Bob" and click **Join Chat**.
-6. Type in either tab — messages, presence counts, join notifications, and typing indicators appear instantly in both tabs!
+Open `http://localhost:5173`. Without Supabase credentials, TempChat runs in **in-memory mode** (plus browser `BroadcastChannel` local fallback when no server is reachable).
 
----
+### Production Build & Start (In-Memory Mode)
 
-## ☁️ Supabase Cloud Integration
-
-To connect your own Supabase project:
-
-1. Create a project at [supabase.com](https://supabase.com).
-2. Run the SQL schema located in `supabase/schema.sql` inside your **Supabase SQL Editor**.
-3. Create a `.env` file in the project root:
-   ```env
-   VITE_SUPABASE_URL=https://your-project-id.supabase.co
-   VITE_SUPABASE_ANON_KEY=your-supabase-anon-key
-   ```
-   *(Alternatively, click the **Supabase / Realtime** pill in the top navigation bar of the running app to enter and test your project credentials directly without restarting).*
-
----
-
-## 🧪 Automated Test Suite
-
-Run the full end-to-end multi-user real-time test suite:
 ```bash
-npm run test:e2e
-# or:
-npx tsx scripts/verify-tempchat.ts
+npm run build
+npm start
 ```
 
-All 22 core assertions covering room creation, link joining, real-time message sync, presence, rate limiting, and cascade destruction are verified.
+---
+
+## Persistence Modes & Configuration
+
+Copy `.env.example` to `.env` (never commit `.env`):
+
+### Mode 1: In-Memory (Default)
+Leave `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` unset. Fast and zero-config, **data does not survive server restarts**.
+
+### Mode 2: Supabase PostgreSQL (Durable)
+1. Apply `supabase/schema.sql` and `supabase/migrations/20261219_phase3d_additive_schema.sql` to a dedicated Supabase project (staging first).
+2. Generate a 32-byte encryption key for persisted view-once messages:
+   ```bash
+   node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+   ```
+3. Configure server-only environment variables:
+   ```env
+   SUPABASE_URL=https://your-project-id.supabase.co
+   SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+   VIEW_ONCE_ENC_KEYS={"k1":"your-base64-32-byte-key"}
+   VIEW_ONCE_ACTIVE_KID=k1
+   ```
+4. **Fail-closed behavior:** When PostgreSQL mode is configured, database failures return HTTP `503` — the server never silently falls back to in-memory storage.
+
+> **Do not** expose `SUPABASE_SERVICE_ROLE_KEY` or `VIEW_ONCE_ENC_KEYS` in frontend (`VITE_*`) variables.
+
+---
+
+## Testing
+
+```bash
+npm run build                  # Client + server TypeScript builds
+npm run lint                   # oxlint
+npm run test:e2e               # Core engine & local fallback tests
+npm run test:server            # Production HTTP/WS, auth, security & Slice 3A-3C tests
+npx tsx scripts/verify-supabase-adapter.ts   # Isolated mocked PostgREST adapter tests
+npm audit --omit=dev           # Production dependency vulnerability check
+```
+
+With a disposable local PostgreSQL 16 Docker container (`tempchat-3d-val`):
+```bash
+npx tsx scripts/verify-repository.ts      # InMemory + PostgresRepository contract tests
+npx tsx scripts/verify-core-postgres.ts   # Full HTTP/WS server backed by Postgres 16
+```
+
+---
+
+## Known Limitations
+
+- **Not end-to-end encrypted:** Standard messages are protected in transit (TLS/WSS) and by server-side access controls, not client-held E2E keys. Only persisted one-time-view secrets are additionally AES-256-GCM encrypted at rest in PostgreSQL mode.
+- **Single-instance real-time state:** WebSocket fan-out, typing indicators, delivery receipts, and rate-limit windows live in Node process memory; horizontal scaling requires shared pub/sub.
+- **Hosted Supabase not yet verified:** PostgreSQL integration tests have been executed against an isolated local `postgres:16-alpine` container, not a live hosted Supabase project.
+- **Existing `participants.session_token` column:** Retained as a `''` placeholder during the additive schema phase until a future lockdown migration drops it.
+
+---
+
+## Portfolio Highlights & Demo Flow
+
+**Suggested screenshots:**
+1. Create Room dialog with custom duration, room password, and burn-on-exit toggle.
+2. Active chat room showing live countdown timer, typing indicator, delivery checkmarks, and full Unicode emoji picker/reactions.
+3. Disappearing message TTL selector + one-time-view reveal state.
+4. Owner controls (lock room, kick participant, delete room) + offline QR invite modal.
+
+**Suggested 60-second demo sequence:**
+1. Create a password-protected room in Tab 1 (desktop) and open the local QR invite modal.
+2. Join from Tab 2, send a message with reply + ZWJ emoji reaction, and show real-time delivery + typing.
+3. Send a one-time-view message and reveal it once from Tab 2 (confirm Tab 1 shows viewed/consumed).
+4. Lock the room, attempt a third join (blocked), then kick Tab 2 (WS closes `4003`).

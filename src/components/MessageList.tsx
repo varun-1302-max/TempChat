@@ -31,23 +31,6 @@ interface MessageListProps {
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🔥'];
 
-const NICKNAME_COLORS = [
-  'text-blue-600 dark:text-blue-400',
-  'text-purple-600 dark:text-purple-400',
-  'text-emerald-600 dark:text-emerald-400',
-  'text-amber-600 dark:text-amber-400',
-  'text-rose-600 dark:text-rose-400',
-  'text-indigo-600 dark:text-indigo-400',
-];
-
-function getNicknameColor(nick: string): string {
-  let hash = 0;
-  for (let i = 0; i < nick.length; i++) {
-    hash = nick.charCodeAt(i) + ((hash << 5) - hash);
-  }
-  return NICKNAME_COLORS[Math.abs(hash) % NICKNAME_COLORS.length];
-}
-
 function formatTime(isoStr: string): string {
   try {
     return new Date(isoStr).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -189,7 +172,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
   const renderReactions = (msg: Message, isSelf: boolean) => {
     if (!msg.reactions || Object.keys(msg.reactions).length === 0) return null;
     return (
-      <div className={`flex flex-wrap gap-1 mt-1 ${isSelf ? 'justify-end' : 'justify-start'}`}>
+      <div className={`flex flex-wrap gap-1 -mt-2 relative z-10 ${isSelf ? 'justify-end pr-2' : 'justify-start pl-2'}`}>
         {Object.entries(msg.reactions).map(([emoji, users]) => {
           const reacted = users.includes(currentParticipant.id);
           return (
@@ -197,14 +180,14 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
               key={emoji}
               type="button"
               onClick={() => onToggleReaction?.(msg, emoji)}
-              className={`font-emoji inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs border transition-colors ${
+              className={`font-emoji inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs border backdrop-blur-md shadow-sm transition-colors ${
                 reacted
-                  ? 'bg-primary/15 border-primary/50 text-primary font-semibold'
-                  : 'bg-surface-container border-outline-variant/60 text-on-surface hover:bg-surface-container-high'
+                  ? 'bg-[#0095f6]/20 border-[#0095f6]/50 text-[#0066cc] dark:bg-[#0095f6]/30 dark:border-[#38bdf8]/60 dark:text-white font-semibold'
+                  : 'bg-white/95 border-black/10 text-slate-800 hover:bg-white dark:bg-[#0f172a]/90 dark:border-white/20 dark:text-white/95 dark:hover:bg-[#1e293b]'
               }`}
             >
               <span>{emoji}</span>
-              <span className="text-[11px] font-sans">{users.length}</span>
+              {users.length > 1 && <span className="text-[11px] font-sans">{users.length}</span>}
             </button>
           );
         })}
@@ -357,15 +340,15 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
   };
 
   return (
-    <div className="relative flex-1 flex flex-col min-h-0 bg-surface">
+    <div className="relative flex-1 flex flex-col min-h-0 bg-transparent">
       <div
         ref={containerRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 flex flex-col gap-2.5"
+        className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 flex flex-col gap-2"
       >
         {/* Subtle Disappearing Notice Pill */}
         <div className="flex justify-center my-2">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-surface-container text-on-surface-variant text-[11px] font-medium shadow-2xs text-center">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/75 dark:bg-black/35 backdrop-blur-md border border-black/10 dark:border-white/15 text-slate-700 dark:text-white/90 text-[11px] font-medium shadow-sm text-center">
             <span className="material-symbols-outlined text-[14px]">lock</span>
             <span>Messages disappear when the room timer ends. Zero logs kept.</span>
           </div>
@@ -378,7 +361,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
               type="button"
               disabled={isLoadingMore}
               onClick={handleLoadMoreClick}
-              className="px-3.5 py-1.5 rounded-full bg-surface-container hover:bg-surface-container-high text-xs font-medium text-on-surface-variant transition-colors disabled:opacity-60"
+              className="px-3.5 py-1.5 rounded-full bg-white/75 hover:bg-white dark:bg-black/35 dark:hover:bg-black/50 backdrop-blur-md border border-black/10 dark:border-white/15 text-xs font-medium text-slate-700 dark:text-white/90 transition-colors disabled:opacity-60"
             >
               {isLoadingMore ? 'Loading earlier…' : 'Load earlier messages'}
             </button>
@@ -418,10 +401,10 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                 {normalizedSearch ? 'search_off' : 'chat_bubble_outline'}
               </span>
             </div>
-            <h4 className="text-base font-bold text-on-surface">
+            <h4 className="text-base font-bold text-slate-900 dark:text-white drop-shadow-xs">
               {normalizedSearch ? 'No Matching Messages' : 'No Messages Yet'}
             </h4>
-            <p className="text-xs text-on-surface-variant max-w-xs mt-1 mb-4">
+            <p className="text-xs text-slate-600 dark:text-white/80 max-w-xs mt-1 mb-4 drop-shadow-xs">
               {normalizedSearch
                 ? 'Try a different keyword or clear your search.'
                 : 'Say hello or share the link with a friend to start chatting.'}
@@ -454,7 +437,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
           if (msg.is_system) {
             return (
               <div key={msg.id} className="flex justify-center my-1.5">
-                <span className="px-3 py-1 rounded-full bg-surface-container text-on-surface-variant text-[11px] font-medium">
+                <span className="px-3 py-1 rounded-full bg-white/75 dark:bg-black/35 backdrop-blur-md border border-black/10 dark:border-white/10 text-slate-700 dark:text-white/90 text-[11px] font-medium">
                   {msg.content}
                 </span>
               </div>
@@ -468,7 +451,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
             <React.Fragment key={msg.id}>
               {showDate && (
                 <div className="flex justify-center my-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-surface-container text-on-surface-variant text-[10px] font-semibold uppercase tracking-wide">
+                  <span className="px-2.5 py-0.5 rounded-full bg-white/75 dark:bg-black/35 backdrop-blur-md border border-black/10 dark:border-white/10 text-slate-600 dark:text-white/85 text-[10px] font-semibold uppercase tracking-wide">
                     {dateLabel}
                   </span>
                 </div>
@@ -486,10 +469,10 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                     }}
                   >
                     <div
-                      className={`px-4 py-2.5 rounded-2xl rounded-tr-xs shadow-xs break-words max-w-full ${
+                      className={`px-4 py-2.5 rounded-[22px] rounded-br-[6px] shadow-md break-words max-w-full ${
                         isDeleted
-                          ? 'bg-surface-container text-on-surface-variant italic'
-                          : 'bg-primary text-white'
+                          ? 'bg-black/35 backdrop-blur-md border border-white/10 text-white/70 italic'
+                          : 'bg-gradient-to-br from-[#0095f6] via-[#4f46e5] to-[#7c3aed] text-white'
                       }`}
                     >
                       {msg.reply_to_preview && !isDeleted && (
@@ -509,7 +492,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                       </p>
                     </div>
                     {renderReactions(msg, true)}
-                    <div className="flex items-center gap-1 mt-1 pr-1 text-[11px] text-on-surface-variant">
+                    <div className="flex items-center gap-1 mt-1 pr-1 text-[11px] text-slate-500 dark:text-white/80 drop-shadow-xs">
                       {msg.expires_at && !isDeleted && (
                         <span className="material-symbols-outlined text-[13px] text-amber-500" title={`Disappears at ${formatFullTimestamp(msg.expires_at)}`}>
                           timer
@@ -576,7 +559,10 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                   </div>
                 </div>
               ) : (
-                <div className="flex items-end gap-1.5 max-w-[90%] sm:max-w-lg self-start group transition-all">
+                <div className="flex items-end gap-2 max-w-[90%] sm:max-w-lg self-start group transition-all">
+                  <div className="w-7 h-7 rounded-full bg-white/90 dark:bg-white/15 border border-black/10 dark:border-white/20 text-slate-800 dark:text-white text-[11px] font-bold flex items-center justify-center flex-shrink-0 mb-5 backdrop-blur-md shadow-xs">
+                    {(msg.nickname || 'A').slice(0, 1).toUpperCase()}
+                  </div>
                   <div
                     className="flex flex-col items-start min-w-0"
                     onClick={() => {
@@ -585,14 +571,14 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                       }
                     }}
                   >
-                    <span className={`text-[11px] font-semibold mb-0.5 ml-1 ${getNicknameColor(msg.nickname || 'A')}`}>
+                    <span className="text-[11px] font-semibold mb-0.5 ml-2 text-slate-600 dark:text-white/75 drop-shadow-xs">
                       {msg.nickname}
                     </span>
                     <div
-                      className={`px-4 py-2.5 rounded-2xl rounded-tl-xs shadow-xs break-words max-w-full ${
+                      className={`px-4 py-2.5 rounded-[22px] rounded-bl-[6px] shadow-sm break-words max-w-full ${
                         isDeleted
-                          ? 'bg-surface-container text-on-surface-variant italic'
-                          : 'bg-[#f0f2f5] dark:bg-[#262626] text-[#050505] dark:text-[#f3f4f6]'
+                          ? 'bg-white/70 dark:bg-black/35 backdrop-blur-md text-slate-500 dark:text-white/70 italic border border-black/10 dark:border-white/10'
+                          : 'bg-white/90 dark:bg-white/12 backdrop-blur-xl border border-black/5 dark:border-white/18 text-slate-900 dark:text-white'
                       }`}
                     >
                       {msg.reply_to_preview && !isDeleted && (
@@ -642,7 +628,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                       )}
                     </div>
                     {renderReactions(msg, false)}
-                    <div className="flex items-center gap-1 mt-1 ml-1 text-[11px] text-on-surface-variant">
+                    <div className="flex items-center gap-1 mt-1 ml-1 text-[11px] text-slate-500 dark:text-white/80 drop-shadow-xs">
                       {msg.expires_at && !isDeleted && (
                         <span className="material-symbols-outlined text-[13px] text-amber-500" title={`Disappears at ${formatFullTimestamp(msg.expires_at)}`}>
                           timer
@@ -661,17 +647,21 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
           );
         })}
 
-        {/* Real-time Typing Indicator */}
+        {/* Real-time Typing Indicator (WhatsApp style) */}
         {otherTypingUsers.length > 0 && (
-          <div className="flex items-center gap-2 animate-fade-in self-start ml-1 mt-1">
-            <div className="bg-[#f0f2f5] dark:bg-[#262626] px-3.5 py-2.5 rounded-full flex items-center gap-1.5 shadow-xs">
-              <span className="w-2 h-2 rounded-full bg-on-surface-variant/70 animate-bounce" style={{ animationDelay: '0s' }} />
-              <span className="w-2 h-2 rounded-full bg-on-surface-variant/70 animate-bounce" style={{ animationDelay: '0.15s' }} />
-              <span className="w-2 h-2 rounded-full bg-on-surface-variant/70 animate-bounce" style={{ animationDelay: '0.3s' }} />
-            </div>
-            <span className="text-xs text-on-surface-variant">
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-col items-start gap-0.5 self-start ml-0.5 mt-1 animate-fade-in"
+          >
+            <span className="text-[11px] font-semibold ml-1 text-emerald-700 dark:text-emerald-300 drop-shadow-xs">
               {formatTypingLabel(otherTypingUsers)}
             </span>
+            <div className="px-3.5 py-2.5 rounded-[22px] rounded-bl-[6px] bg-white/90 dark:bg-white/12 backdrop-blur-xl border border-black/5 dark:border-white/18 shadow-sm inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#0095f6] dark:bg-[#38bdf8] typing-dot" style={{ animationDelay: '0s' }} />
+              <span className="w-2 h-2 rounded-full bg-[#0095f6] dark:bg-[#38bdf8] typing-dot" style={{ animationDelay: '0.18s' }} />
+              <span className="w-2 h-2 rounded-full bg-[#0095f6] dark:bg-[#38bdf8] typing-dot" style={{ animationDelay: '0.36s' }} />
+            </div>
           </div>
         )}
 

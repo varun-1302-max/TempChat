@@ -26,6 +26,7 @@ export interface RoomSubscriptionCallbacks {
   onRemoved?: () => void;
   onRoomExpired: () => void;
   onConnectionStatus?: (status: ConnectionStatus) => void;
+  onSignal?: (fromParticipantId: string, fromNickname: string, payload: unknown) => void;
 }
 
 // Rate limiter helper: max 5 messages per 3 seconds per participant, with periodic pruning
@@ -282,6 +283,12 @@ if (localBroadcastChannel) {
         if (e.participantId === data.participantId) {
           removeStoredSession(data.roomId);
           e.callbacks.onRemoved?.();
+        }
+      });
+    } else if (data.type === 'SIGNAL' && typeof data.fromParticipantId === 'string' && data.payload !== undefined) {
+      listeners.forEach((e) => {
+        if (e.participantId === data.targetParticipantId) {
+          e.callbacks.onSignal?.(data.fromParticipantId, data.fromNickname || 'Peer', data.payload);
         }
       });
     } else if (data.type === 'EXPIRED') {
@@ -1213,6 +1220,8 @@ export class ChatService {
               callbacks.onOwnerChanged?.(data.ownerId);
             } else if (data.type === 'ROOM_SETTINGS' && typeof data.is_locked === 'boolean') {
               callbacks.onRoomSettings?.({ is_locked: data.is_locked });
+            } else if (data.type === 'SIGNAL' && typeof data.fromParticipantId === 'string' && data.payload !== undefined) {
+              callbacks.onSignal?.(data.fromParticipantId, data.fromNickname || 'Peer', data.payload);
             } else if (data.type === 'EXPIRED') {
               fireExpired();
             }
@@ -1346,6 +1355,33 @@ export class ChatService {
         }
       }
     };
+  }
+
+  /**
+   * Relay WebRTC SDP/ICE signaling for direct P2P file transfers (bytes never touch the server)
+   */
+  static sendSignal(
+    room: Room,
+    fromParticipant: Participant,
+    targetParticipantId: string,
+    payload: unknown
+  ): void {
+    const ws = activeWebSockets.get(room.id);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'SIGNAL', targetParticipantId, payload }));
+      return;
+    }
+    if (serverBackedRooms.has(room.id)) return;
+    if (localBroadcastChannel) {
+      localBroadcastChannel.postMessage({
+        roomId: room.id,
+        type: 'SIGNAL',
+        fromParticipantId: fromParticipant.id,
+        fromNickname: fromParticipant.nickname,
+        targetParticipantId,
+        payload,
+      });
+    }
   }
 
   /**

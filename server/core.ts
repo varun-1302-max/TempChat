@@ -1,6 +1,12 @@
 import crypto from 'crypto';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
+import {
+  createRepositoryFromEnv,
+  hashSessionToken,
+  RepositoryError,
+  type TempChatRepository,
+} from './repository.js';
 
 export interface Room {
   id: string;
@@ -93,6 +99,8 @@ export interface TempChatCoreOptions {
   maxDurationMinutes?: number;
   allowedOrigin?: string;
   trustProxy?: boolean;
+  /** Optional persistence repository (defaults to Supabase Postgres when env vars are set, else in-memory). */
+  repository?: TempChatRepository;
 }
 
 const TOKEN_CHARS = '23456789abcdefghjkmnpqrstuvwxyz';
@@ -422,6 +430,13 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
   const maxDurationMinutes = options.maxDurationMinutes ?? 1440;
   const allowedOrigin = options.allowedOrigin ?? process.env.ALLOWED_ORIGIN ?? '';
   const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === 'true';
+  const hasSupabaseUrl = Boolean(process.env.SUPABASE_URL?.trim());
+  const hasSupabaseServiceKey = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY?.trim());
+  const externalRepo =
+    options.repository ??
+    (hasSupabaseUrl || hasSupabaseServiceKey ? createRepositoryFromEnv() : null);
+  const repoTypingByRoom = new Map<string, Map<string, TypingUser>>();
+  const repoDeliveredByRoom = new Map<string, Map<string, Set<string>>>();
 
   const rooms = new Map<string, RoomStore>();
   const tokenToRoomId = new Map<string, string>();
@@ -783,6 +798,8 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         messageId?: string;
         isTyping?: boolean;
         typingUsers?: unknown[];
+        targetParticipantId?: string;
+        payload?: unknown;
       };
       try {
         data = JSON.parse(raw.toString());
@@ -800,6 +817,62 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         const roomId = typeof data.roomId === 'string' ? data.roomId : '';
         const participantId = typeof data.participantId === 'string' ? data.participantId : '';
         const sessionToken = typeof data.sessionToken === 'string' ? data.sessionToken : '';
+
+        if (externalRepo) {
+          void (async () => {
+            try {
+              const tokenHash = hashSessionToken(sessionToken);
+              const res = await externalRepo.verifySession(roomId, tokenHash);
+              if (res.status === 'room_not_found') {
+                clearTimeout(authTimer);
+                ws.close(WS_CLOSE_EXPIRED, 'Room expired or not found');
+                return;
+              }
+              if (res.status === 'revoked') {
+                clearTimeout(authTimer);
+                ws.close(WS_CLOSE_REMOVED, 'Removed by room owner');
+                return;
+              }
+              if (res.status !== 'ok' || res.participant.id !== participantId) {
+                clearTimeout(authTimer);
+                ws.close(WS_CLOSE_UNAUTHORIZED, 'Invalid session');
+                return;
+              }
+              clearTimeout(authTimer);
+              authedRoomId = roomId;
+              authedParticipantId = res.participant.id;
+              let roomSockets = socketsByRoom.get(roomId);
+              if (!roomSockets) {
+                roomSockets = new Set();
+                socketsByRoom.set(roomId, roomSockets);
+              }
+              clientEntry = {
+                ws,
+                roomId,
+                participantId: res.participant.id,
+                nickname: res.participant.nickname,
+                isAlive,
+              };
+              roomSockets.add(clientEntry);
+              activeParticipantSockets.set(authedParticipantId, (activeParticipantSockets.get(authedParticipantId) || 0) + 1);
+              safeSend(ws, JSON.stringify({ type: 'AUTH_OK', roomId }));
+              const list = await externalRepo.listParticipants(roomId, tokenHash);
+              broadcastToRoom(roomId, {
+                type: 'PARTICIPANTS',
+                roomId,
+                participants: list.map((p) => ({
+                  id: p.id,
+                  nickname: p.nickname,
+                  online: (activeParticipantSockets.get(p.id) || 0) > 0,
+                })),
+              });
+            } catch {
+              clearTimeout(authTimer);
+              ws.close(WS_CLOSE_UNAUTHORIZED, 'Authentication failed');
+            }
+          })();
+          return;
+        }
 
         const store = rooms.get(roomId);
         if (!store || isExpired(store.room)) {
@@ -858,6 +931,81 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
             roomId,
             typingUsers: activeTyping,
           }));
+        }
+        return;
+      }
+
+      if (data.type === 'SIGNAL' && typeof data.targetParticipantId === 'string' && data.payload !== undefined) {
+        // Relay WebRTC SDP/ICE signaling only (file bytes never touch the server)
+        const roomSockets = socketsByRoom.get(authedRoomId);
+        if (roomSockets) {
+          const out = JSON.stringify({
+            type: 'SIGNAL',
+            roomId: authedRoomId,
+            fromParticipantId: authedParticipantId,
+            fromNickname: clientEntry.nickname,
+            payload: data.payload,
+          });
+          for (const client of roomSockets) {
+            if (client.participantId === data.targetParticipantId && client.ws !== ws) {
+              safeSend(client.ws, out);
+            }
+          }
+        }
+        return;
+      }
+
+      if (externalRepo) {
+        if (data.type === 'DELIVERED' && typeof data.messageId === 'string' && UUID_RE.test(data.messageId)) {
+          let roomAcks = repoDeliveredByRoom.get(authedRoomId);
+          if (!roomAcks) {
+            roomAcks = new Map();
+            repoDeliveredByRoom.set(authedRoomId, roomAcks);
+          }
+          let acks = roomAcks.get(data.messageId);
+          if (!acks) {
+            acks = new Set();
+            roomAcks.set(data.messageId, acks);
+          }
+          const wasEmpty = acks.size === 0;
+          acks.add(authedParticipantId);
+          if (wasEmpty) {
+            broadcastToRoom(authedRoomId, {
+              type: 'MESSAGE_DELIVERED',
+              roomId: authedRoomId,
+              messageId: data.messageId,
+            });
+          }
+          return;
+        }
+        if (data.type === 'TYPING') {
+          const isTyping =
+            typeof data.isTyping === 'boolean'
+              ? data.isTyping
+              : Array.isArray(data.typingUsers) && data.typingUsers.length > 0;
+          let typingMap = repoTypingByRoom.get(authedRoomId);
+          if (!typingMap) {
+            typingMap = new Map();
+            repoTypingByRoom.set(authedRoomId, typingMap);
+          }
+          if (isTyping) {
+            typingMap.set(authedParticipantId, {
+              participantId: authedParticipantId,
+              nickname: clientEntry.nickname,
+              lastTypingAt: Date.now(),
+            });
+          } else {
+            typingMap.delete(authedParticipantId);
+          }
+          broadcastToRoom(
+            authedRoomId,
+            {
+              type: 'TYPING',
+              roomId: authedRoomId,
+              typingUsers: Array.from(typingMap.values()),
+            },
+            ws
+          );
         }
         return;
       }
@@ -982,6 +1130,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
       for (const set of socketsByRoom.values()) socketCount += set.size;
       sendJson(req, res, 200, {
         status: 'ok',
+        persistenceMode: externalRepo ? 'repository' : 'memory',
         uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
         rooms: rooms.size,
         sockets: socketCount,
@@ -991,6 +1140,406 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         },
       });
       return true;
+    }
+
+    // Repository-backed REST dispatch (fail-closed; never falls back to in-memory)
+    if (externalRepo) {
+      const repo = externalRepo;
+      try {
+        // CREATE ROOM
+        if (req.method === 'POST' && pathname === '/api/rooms') {
+          if (!createRoomLimiter.allow(getClientIp(req, trustProxy))) {
+            sendJson(req, res, 429, { error: 'Too many rooms created. Please wait a moment.' });
+            return true;
+          }
+          const body = await parseJsonBody(req, maxBodyBytes);
+          const nickname = sanitizeText(body.nickname, 30);
+          if (!nickname) {
+            sendJson(req, res, 400, { error: 'Nickname is required' });
+            return true;
+          }
+          const rawDuration = body.durationMinutes;
+          const duration = rawDuration === undefined ? 60 : Number(rawDuration);
+          if (!Number.isFinite(duration) || duration < minDurationMinutes || duration > maxDurationMinutes) {
+            sendJson(req, res, 400, { error: `Duration must be between ${minDurationMinutes} and ${maxDurationMinutes} minutes` });
+            return true;
+          }
+          let passwordHash: string | null = null;
+          if (typeof body.password === 'string' && body.password.length > 0) {
+            if (body.password.length > MAX_PASSWORD_LENGTH) {
+              sendJson(req, res, 400, { error: `Password must be ${MAX_PASSWORD_LENGTH} characters or fewer` });
+              return true;
+            }
+            passwordHash = await hashPassword(body.password);
+          }
+          const token = generateRoomToken();
+          const roomId = crypto.randomUUID();
+          const participantId = crypto.randomUUID();
+          const sessionToken = generateSessionToken();
+          const expiresAt = new Date(Date.now() + duration * 60 * 1000).toISOString();
+          const created = await repo.createRoom({
+            roomId,
+            roomToken: token,
+            expiresAt,
+            burnOnExit: typeof body.burnOnExit === 'boolean' ? body.burnOnExit : true,
+            typingEnabled: typeof body.typingEnabled === 'boolean' ? body.typingEnabled : true,
+            isLocked: typeof body.isLocked === 'boolean' ? body.isLocked : false,
+            passwordHash,
+            ownerId: participantId,
+            ownerNickname: nickname,
+            ownerTokenHash: hashSessionToken(sessionToken),
+          });
+          sendJson(req, res, 201, {
+            room: created.room,
+            participant: { ...created.participant, session_token: sessionToken },
+          });
+          return true;
+        }
+
+        // JOIN ROOM
+        const joinM = req.method === 'POST' ? pathname.match(ROUTE_ROOM_JOIN) : null;
+        if (joinM) {
+          if (!joinRoomLimiter.allow(getClientIp(req, trustProxy))) {
+            sendJson(req, res, 429, { error: 'Too many join attempts. Please wait a moment.' });
+            return true;
+          }
+          const token = normalizeServerToken(decodeURIComponent(joinM[1]));
+          if (!ROOM_TOKEN_RE.test(token)) {
+            sendJson(req, res, 404, { error: 'Room expired or not found' });
+            return true;
+          }
+          const body = await parseJsonBody(req, maxBodyBytes);
+          const nickname = sanitizeText(body.nickname, 30);
+          if (!nickname) {
+            sendJson(req, res, 400, { error: 'Nickname is required' });
+            return true;
+          }
+          const lookup = await repo.getRoomByToken(token, true);
+          if (!lookup) {
+            sendJson(req, res, 404, { error: 'Room expired or not found' });
+            return true;
+          }
+          if (lookup.room.is_locked) {
+            sendJson(req, res, 403, { error: 'This room is locked by the owner' });
+            return true;
+          }
+          if (lookup.passwordHash) {
+            const pwKey = `${getClientIp(req, trustProxy)}:${token}`;
+            const inFlight = inFlightPasswordChecks.get(pwKey) || 0;
+            if (passwordFailLimiter.activeCount(pwKey) + inFlight >= PASSWORD_FAIL_LIMIT) {
+              sendJson(req, res, 429, { error: 'Too many incorrect password attempts. Please wait a minute.' });
+              return true;
+            }
+            const supplied = typeof body.password === 'string' ? body.password : '';
+            if (!supplied) {
+              passwordFailLimiter.allow(pwKey);
+              sendJson(req, res, 401, { error: 'Incorrect room password' });
+              return true;
+            }
+            inFlightPasswordChecks.set(pwKey, inFlight + 1);
+            let ok = false;
+            try {
+              ok = await verifyPassword(supplied, lookup.passwordHash);
+            } finally {
+              const next = (inFlightPasswordChecks.get(pwKey) || 1) - 1;
+              if (next <= 0) inFlightPasswordChecks.delete(pwKey);
+              else inFlightPasswordChecks.set(pwKey, next);
+            }
+            if (!ok) {
+              passwordFailLimiter.allow(pwKey);
+              sendJson(req, res, 401, { error: 'Incorrect room password' });
+              return true;
+            }
+          }
+          const sessionToken = generateSessionToken();
+          const tokenHash = hashSessionToken(sessionToken);
+          const joined = await repo.joinRoom({
+            roomToken: token,
+            participantId: crypto.randomUUID(),
+            nickname,
+            tokenHash,
+            maxParticipants: maxParticipantsPerRoom,
+          });
+          broadcastToRoom(joined.room.id, { type: 'SYSTEM', roomId: joined.room.id, text: `${nickname} joined the room` });
+          const list = await repo.listParticipants(joined.room.id, tokenHash);
+          broadcastToRoom(joined.room.id, {
+            type: 'PARTICIPANTS',
+            roomId: joined.room.id,
+            participants: list.map((p) => ({ ...p, online: (activeParticipantSockets.get(p.id) || 0) > 0 })),
+          });
+          sendJson(req, res, 200, {
+            room: joined.room,
+            participant: { ...joined.participant, session_token: sessionToken },
+          });
+          return true;
+        }
+
+        // GET MESSAGES
+        const gMsgM = req.method === 'GET' ? pathname.match(ROUTE_ROOM_MESSAGES) : null;
+        if (gMsgM) {
+          const roomId = gMsgM[1];
+          if (!UUID_RE.test(roomId)) {
+            sendJson(req, res, 404, { error: 'Room expired or not found' });
+            return true;
+          }
+          const rawLimit = Number(searchParams.get('limit'));
+          const msgs = await repo.getMessages(roomId, hashSessionToken(getHeaderToken(req)), {
+            since: searchParams.get('since'),
+            before: searchParams.get('before'),
+            beforeId: searchParams.get('beforeId'),
+            limit: Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 50,
+          });
+          sendJson(req, res, 200, msgs);
+          return true;
+        }
+
+        // POST MESSAGE
+        const pMsgM = req.method === 'POST' ? pathname.match(ROUTE_ROOM_MESSAGES) : null;
+        if (pMsgM) {
+          const roomId = pMsgM[1];
+          if (!UUID_RE.test(roomId)) {
+            sendJson(req, res, 404, { error: 'Room expired or not found' });
+            return true;
+          }
+          const body = await parseJsonBody(req, maxBodyBytes);
+          const sessionToken = getHeaderToken(req) || (typeof body.sessionToken === 'string' ? body.sessionToken : '');
+          const tokenHash = hashSessionToken(sessionToken);
+          const participantId = typeof body.participantId === 'string' ? body.participantId : '';
+          if (!messageLimiter.allow(participantId)) {
+            sendJson(req, res, 429, { error: 'Please wait a moment before sending another message' });
+            return true;
+          }
+          const content = sanitizeText(body.content, 2000);
+          if (!content) {
+            sendJson(req, res, 400, { error: 'Message cannot be empty' });
+            return true;
+          }
+          let expiresAt: string | null = null;
+          if (body.ttlSeconds !== undefined && body.ttlSeconds !== null) {
+            const ttl = body.ttlSeconds;
+            if (typeof ttl !== 'number' || !Number.isInteger(ttl) || ttl < MIN_MSG_TTL_SECONDS || ttl > MAX_MSG_TTL_SECONDS) {
+              sendJson(req, res, 400, { error: `Message TTL must be an integer between ${MIN_MSG_TTL_SECONDS} and ${MAX_MSG_TTL_SECONDS} seconds` });
+              return true;
+            }
+            expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+          }
+          const replyToId = typeof body.replyToId === 'string' && UUID_RE.test(body.replyToId) ? body.replyToId : null;
+          let replyPreviewText: string | null = null;
+          if (replyToId) {
+            const recent = await repo.getMessages(roomId, tokenHash, { limit: 200 });
+            const target = recent.find((m) => m.id === replyToId);
+            if (target && !target.deleted_at && !target.view_once) {
+              replyPreviewText = sliceGraphemes(target.content, 60);
+            }
+          }
+          const message = await repo.sendMessage({
+            messageId: crypto.randomUUID(),
+            roomId,
+            participantId,
+            tokenHash,
+            content,
+            clientId: typeof body.clientId === 'string' ? sanitizeText(body.clientId, 64) : null,
+            replyToId,
+            replyPreviewText,
+            expiresAt,
+            viewOnce: body.viewOnce === true,
+          });
+          broadcastToRoom(roomId, { type: 'MESSAGE', roomId, message });
+          sendJson(req, res, 201, message);
+          return true;
+        }
+
+        // EDIT MESSAGE
+        const eMsgM = req.method === 'PATCH' ? pathname.match(ROUTE_ROOM_MESSAGE_ID) : null;
+        if (eMsgM) {
+          const [, roomId, messageId] = eMsgM;
+          const body = await parseJsonBody(req, maxBodyBytes);
+          const sessionToken = getHeaderToken(req) || (typeof body.sessionToken === 'string' ? body.sessionToken : '');
+          const tokenHash = hashSessionToken(sessionToken);
+          const clientIp = getClientIp(req, trustProxy);
+          if (!editLimiter.allow(tokenHash) || !editLimiter.allow(`ip:${clientIp}`)) {
+            sendJson(req, res, 429, { error: 'Too many edits. Please wait a moment.' });
+            return true;
+          }
+          const content = sanitizeText(body.content, 2000);
+          if (!content) {
+            sendJson(req, res, 400, { error: 'Message cannot be empty' });
+            return true;
+          }
+          const msg = await repo.editMessage(roomId, messageId, tokenHash, content);
+          broadcastToRoom(roomId, { type: 'MESSAGE_UPDATED', roomId, message: msg });
+          sendJson(req, res, 200, msg);
+          return true;
+        }
+
+        // DELETE MESSAGE
+        const dMsgM = req.method === 'DELETE' ? pathname.match(ROUTE_ROOM_MESSAGE_ID) : null;
+        if (dMsgM) {
+          const [, roomId, messageId] = dMsgM;
+          const tokenHash = hashSessionToken(getHeaderToken(req));
+          const clientIp = getClientIp(req, trustProxy);
+          if (!deleteMsgLimiter.allow(tokenHash) || !deleteMsgLimiter.allow(`ip:${clientIp}`)) {
+            sendJson(req, res, 429, { error: 'Too many deletions. Please wait a moment.' });
+            return true;
+          }
+          const del = await repo.deleteMessage(roomId, messageId, tokenHash);
+          broadcastToRoom(roomId, { type: 'MESSAGE_DELETED', roomId, messageId: del.messageId, deleted_at: del.deleted_at });
+          sendJson(req, res, 200, { success: true, messageId: del.messageId, deleted_at: del.deleted_at });
+          return true;
+        }
+
+        // VIEW ONCE
+        const vMsgM = req.method === 'POST' ? pathname.match(ROUTE_ROOM_MESSAGE_VIEW) : null;
+        if (vMsgM) {
+          const [, roomId, messageId] = vMsgM;
+          const tokenHash = hashSessionToken(getHeaderToken(req));
+          const clientIp = getClientIp(req, trustProxy);
+          if (!viewOnceLimiter.allow(tokenHash) || !viewOnceLimiter.allow(`ip:${clientIp}`)) {
+            sendJson(req, res, 429, { error: 'Too many view requests. Please wait a moment.' });
+            return true;
+          }
+          const revealed = await repo.consumeViewOnce(roomId, messageId, tokenHash);
+          broadcastToRoom(roomId, { type: 'MESSAGE_VIEWED', roomId, messageId: revealed.messageId, viewed_at: revealed.viewed_at });
+          sendJson(req, res, 200, revealed);
+          return true;
+        }
+
+        // REACTIONS
+        const rMsgM = req.method === 'POST' ? pathname.match(ROUTE_ROOM_MESSAGE_REACTIONS) : null;
+        if (rMsgM) {
+          const [, roomId, messageId] = rMsgM;
+          const body = await parseJsonBody(req, maxBodyBytes);
+          const sessionToken = getHeaderToken(req) || (typeof body.sessionToken === 'string' ? body.sessionToken : '');
+          const tokenHash = hashSessionToken(sessionToken);
+          const clientIp = getClientIp(req, trustProxy);
+          if (!reactionLimiter.allow(tokenHash) || !reactionLimiter.allow(`ip:${clientIp}`)) {
+            sendJson(req, res, 429, { error: 'Too many reactions. Please wait a moment.' });
+            return true;
+          }
+          if (!isValidEmojiReaction(body.emoji)) {
+            sendJson(req, res, 400, { error: 'Invalid Unicode emoji reaction' });
+            return true;
+          }
+          const updated = await repo.toggleReaction(roomId, messageId, tokenHash, String(body.emoji).trim());
+          broadcastToRoom(roomId, { type: 'MESSAGE_UPDATED', roomId, message: updated });
+          sendJson(req, res, 200, updated);
+          return true;
+        }
+
+        // ROOM SETTINGS (lock/unlock)
+        const sMatch = req.method === 'PATCH' ? pathname.match(ROUTE_ROOM_SETTINGS) : null;
+        if (sMatch) {
+          const roomId = sMatch[1];
+          const body = await parseJsonBody(req, maxBodyBytes);
+          const tokenHash = hashSessionToken(getHeaderToken(req));
+          if (!moderationLimiter.allow(tokenHash)) {
+            sendJson(req, res, 429, { error: 'Too many setting updates. Please wait a moment.' });
+            return true;
+          }
+          const room = await repo.updateRoomLock(roomId, tokenHash, Boolean(body.isLocked));
+          broadcastToRoom(roomId, { type: 'ROOM_SETTINGS', roomId, is_locked: room.is_locked });
+          sendJson(req, res, 200, room);
+          return true;
+        }
+
+        // REMOVE PARTICIPANT
+        const rmM = req.method === 'POST' ? pathname.match(ROUTE_ROOM_REMOVE_PARTICIPANT) : null;
+        if (rmM) {
+          const [, roomId, targetId] = rmM;
+          const tokenHash = hashSessionToken(getHeaderToken(req));
+          if (!moderationLimiter.allow(tokenHash)) {
+            sendJson(req, res, 429, { error: 'Too many moderation actions. Please wait a moment.' });
+            return true;
+          }
+          await repo.removeParticipant(roomId, tokenHash, targetId);
+          closeParticipantSockets(roomId, targetId, WS_CLOSE_REMOVED, 'Removed by room owner');
+          const list = await repo.listParticipants(roomId, tokenHash);
+          broadcastToRoom(roomId, {
+            type: 'PARTICIPANTS',
+            roomId,
+            participants: list.map((p) => ({ ...p, online: (activeParticipantSockets.get(p.id) || 0) > 0 })),
+          });
+          sendJson(req, res, 200, { success: true, removedParticipantId: targetId });
+          return true;
+        }
+
+        // LEAVE ROOM
+        const lvM = req.method === 'POST' ? pathname.match(ROUTE_ROOM_LEAVE) : null;
+        if (lvM) {
+          const roomId = lvM[1];
+          const body = await parseJsonBody(req, maxBodyBytes);
+          const participantId = typeof body.participantId === 'string' ? body.participantId : '';
+          const tokenHash = hashSessionToken(getHeaderToken(req) || (typeof body.sessionToken === 'string' ? body.sessionToken : ''));
+          const resLeave = await repo.leaveRoom(roomId, participantId, tokenHash);
+          if (resLeave.roomDestroyed) {
+            broadcastToRoom(roomId, { type: 'EXPIRED', roomId });
+            clearRoomSockets(roomId, WS_CLOSE_EXPIRED, 'Room expired or deleted');
+            repoTypingByRoom.delete(roomId);
+            repoDeliveredByRoom.delete(roomId);
+          } else if (resLeave.newOwnerId) {
+            broadcastToRoom(roomId, { type: 'OWNER_CHANGED', roomId, ownerId: resLeave.newOwnerId });
+          }
+          sendJson(req, res, 200, { success: true });
+          return true;
+        }
+
+        // GET ROOM BY TOKEN
+        const grM = req.method === 'GET' ? pathname.match(ROUTE_ROOM_TOKEN) : null;
+        if (grM) {
+          const token = normalizeServerToken(decodeURIComponent(grM[1]));
+          if (!ROOM_TOKEN_RE.test(token)) {
+            sendJson(req, res, 404, { error: 'Room not found or expired' });
+            return true;
+          }
+          const lookup = await repo.getRoomByToken(token, false);
+          if (!lookup) {
+            sendJson(req, res, 404, { error: 'Room not found or expired' });
+            return true;
+          }
+          sendJson(req, res, 200, lookup.room);
+          return true;
+        }
+
+        // DESTROY ROOM
+        const drM = req.method === 'DELETE' ? pathname.match(ROUTE_ROOM_TOKEN) : null;
+        if (drM) {
+          const roomId = drM[1];
+          if (!UUID_RE.test(roomId)) {
+            sendJson(req, res, 404, { error: 'Room not found or expired' });
+            return true;
+          }
+          const ok = await repo.destroyRoom(roomId, hashSessionToken(getHeaderToken(req)));
+          if (!ok) {
+            sendJson(req, res, 404, { error: 'Room not found or expired' });
+            return true;
+          }
+          broadcastToRoom(roomId, { type: 'EXPIRED', roomId });
+          clearRoomSockets(roomId, WS_CLOSE_EXPIRED, 'Room expired or deleted');
+          repoTypingByRoom.delete(roomId);
+          repoDeliveredByRoom.delete(roomId);
+          sendJson(req, res, 200, { success: true });
+          return true;
+        }
+
+        sendJson(req, res, 404, { error: 'API endpoint not found' });
+        return true;
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          res.setHeader('Connection', 'close');
+          sendJson(req, res, 413, { error: 'Request payload too large' });
+          return true;
+        }
+        if (err instanceof InvalidJsonError) {
+          sendJson(req, res, 400, { error: 'Invalid JSON body' });
+          return true;
+        }
+        if (err instanceof RepositoryError) {
+          sendJson(req, res, err.httpStatus, { error: err.message });
+          return true;
+        }
+        sendJson(req, res, 503, { error: 'Service temporarily unavailable' });
+        return true;
+      }
     }
 
     try {
@@ -1231,6 +1780,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         }
 
         const before = searchParams.get('before');
+        const beforeId = searchParams.get('beforeId');
         const rawLimit = Number(searchParams.get('limit'));
         if (before || (Number.isFinite(rawLimit) && rawLimit > 0)) {
           const limit = Math.min(200, Math.max(1, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 50));
@@ -1238,10 +1788,18 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           if (before) {
             const beforeMs = Date.parse(before);
             if (Number.isFinite(beforeMs)) {
-              list = list.filter((m) => Date.parse(m.created_at) < beforeMs);
+              list = list.filter((m) => {
+                const msgMs = Date.parse(m.created_at);
+                if (msgMs < beforeMs) return true;
+                if (msgMs === beforeMs && beforeId && UUID_RE.test(beforeId)) return m.id < beforeId;
+                return false;
+              });
             }
           }
-          const page = list.slice(Math.max(0, list.length - limit));
+          const page = list
+            .slice()
+            .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id))
+            .slice(Math.max(0, list.length - limit));
           sendJson(req, res, 200, page);
           return true;
         }

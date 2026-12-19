@@ -3,6 +3,7 @@ import type { Room, Participant, Message, TypingUser } from '../types';
 import { MessageList } from './MessageList';
 import { MessageInput } from './MessageInput';
 import { ChatService, type ConnectionStatus } from '../services/chatService';
+import { P2PFileTransferManager, formatFileSize, type FileTransferItem } from '../services/p2pFileTransfer';
 import { formatTimeRemaining, generateUuid } from '../services/crypto';
 import { sounds } from '../services/sound';
 
@@ -171,8 +172,28 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [editingMessage, setEditingMessage] = useState<Message | null>(null);
   const [revealedViewOnce, setRevealedViewOnce] = useState<Record<string, string>>({});
+  const [fileTransfers, setFileTransfers] = useState<FileTransferItem[]>([]);
   const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
   const hasExpiredRef = useRef(false);
+  const p2pRef = useRef<P2PFileTransferManager | null>(null);
+  const participantsRef = useRef(participants);
+  useEffect(() => {
+    participantsRef.current = participants;
+  }, [participants]);
+
+  useEffect(() => {
+    const manager = new P2PFileTransferManager(
+      (targetId, payload) => {
+        ChatService.sendSignal(room, participant, targetId, payload);
+      },
+      (items) => setFileTransfers(items)
+    );
+    p2pRef.current = manager;
+    return () => {
+      manager.destroy();
+      p2pRef.current = null;
+    };
+  }, [room, participant]);
 
   const showToast = useCallback((msg: string) => {
     setSnackbarMessage(msg);
@@ -357,6 +378,9 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
       onRoomExpired: triggerExpired,
       onConnectionStatus: (status) => {
         setConnectionStatus(status);
+      },
+      onSignal: (fromId, fromNick, payload) => {
+        void p2pRef.current?.handleSignal(fromId, fromNick, payload);
       },
     });
 
@@ -580,6 +604,25 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
     setShowShareModal(true);
   }, []);
 
+  const handleSendFile = useCallback(
+    (file: File) => {
+      const peers = participantsRef.current.filter((p) => p.id !== participant.id && p.online !== false);
+      if (peers.length === 0) {
+        showToast('No online peer in the room to receive the file.');
+        return;
+      }
+      const manager = p2pRef.current;
+      if (!manager) return;
+      for (const peer of peers) {
+        void manager.sendFileToPeer(file, peer.id, peer.nickname).catch((err: Error) => {
+          showToast(err?.message || 'Failed to start file transfer');
+        });
+      }
+      showToast(`Sending "${file.name}" (${formatFileSize(file.size)}) via P2P…`);
+    },
+    [participant.id, showToast]
+  );
+
   const handleConfirmPurge = async () => {
     setShowPurgeModal(false);
     try {
@@ -597,43 +640,45 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
   const activeCount = participants.length > 0 ? participants.length : 1;
 
   return (
-    <div className="flex-1 flex flex-col w-full bg-surface min-h-[calc(100dvh-4rem)] pt-16">
-      {/* Main Chat Workspace Viewport (100dvh safe for mobile keyboards & URL bars) */}
-      <div className="max-w-4xl w-full mx-auto flex flex-col h-[calc(100dvh-4rem)] bg-surface shadow-xs sm:border-x border-outline-variant/40 relative">
-        {/* Top Chat Bar */}
-        <div className="h-16 px-3 sm:px-6 bg-surface flex items-center justify-between border-b border-outline-variant/50 flex-shrink-0 z-20 relative">
-          {/* Left: Back Arrow + Avatar + Room Title + Presence Trigger */}
+    <div className="flex-1 flex flex-col w-full bg-[#f4f7fb] dark:bg-[#030712] min-h-[calc(100dvh-4rem)] pt-16 transition-colors">
+      {/* Main Chat Workspace Viewport — Instagram DM style full-bleed gradient */}
+      <div className="max-w-4xl w-full mx-auto flex flex-col h-[calc(100dvh-4rem)] chat-gradient-bg shadow-xl sm:border-x border-black/5 dark:border-white/10 relative overflow-hidden">
+        {/* Top Translucent Header Bar */}
+        <div className="h-16 px-3 sm:px-5 bg-white/75 dark:bg-black/25 backdrop-blur-xl flex items-center justify-between border-b border-black/10 dark:border-white/10 flex-shrink-0 z-20 relative transition-colors">
+          {/* Left: Back Arrow + Gradient Ring Avatar + Room Title + Status */}
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={onLeaveRoom}
               title="Leave Chat"
-              className="w-9 h-9 -ml-1 sm:-ml-2 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
+              className="w-9 h-9 -ml-1 sm:-ml-2 rounded-full flex items-center justify-center text-slate-700 hover:bg-black/5 hover:text-slate-900 dark:text-white/85 dark:hover:bg-white/10 dark:hover:text-white transition-colors"
             >
               <span className="material-symbols-outlined text-[22px]">arrow_back</span>
             </button>
 
             <div className="relative flex-shrink-0">
-              <div className="w-10 h-10 rounded-full bg-primary/10 text-primary font-bold text-sm flex items-center justify-center border border-primary/20">
-                #
+              <div className="w-10 h-10 rounded-full p-[2px] bg-gradient-to-tr from-[#0095f6] via-[#4f46e5] to-[#a855f7]">
+                <div className="w-full h-full rounded-full bg-white dark:bg-[#091224] text-slate-900 dark:text-white font-bold text-xs flex items-center justify-center">
+                  TC
+                </div>
               </div>
               <span
-                className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-surface ${
+                className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-white dark:border-[#091224] ${
                   connectionStatus === 'connected'
-                    ? 'bg-emerald-500'
+                    ? 'bg-emerald-500 dark:bg-emerald-400'
                     : connectionStatus === 'reconnecting'
-                    ? 'bg-amber-500 animate-pulse'
-                    : 'bg-rose-500'
+                    ? 'bg-amber-500 dark:bg-amber-400 animate-pulse'
+                    : 'bg-rose-500 dark:bg-rose-400'
                 }`}
               />
             </div>
 
             <div className="flex flex-col min-w-0">
-              <span className="text-sm sm:text-base font-bold text-on-surface truncate flex items-center gap-1.5">
-                <span className="truncate">Room {room.room_token}</span>
+              <span className="text-sm sm:text-[15px] font-bold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
+                <span className="truncate">{room.room_token}</span>
                 {isLocked && (
                   <span
-                    className="material-symbols-outlined text-[15px] text-amber-500 flex-shrink-0"
+                    className="material-symbols-outlined text-[15px] text-amber-500 dark:text-amber-400 flex-shrink-0"
                     title="Room locked (invite-only)"
                   >
                     lock
@@ -643,20 +688,31 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
               <span
                 className={`text-xs font-medium flex items-center gap-1.5 ${
                   connectionStatus === 'connected'
-                    ? 'text-emerald-600 dark:text-emerald-400'
+                    ? 'text-slate-600 dark:text-white/70'
                     : connectionStatus === 'reconnecting'
-                    ? 'text-amber-600 dark:text-amber-400'
-                    : 'text-rose-600 dark:text-rose-400'
+                    ? 'text-amber-600 dark:text-amber-300'
+                    : 'text-rose-600 dark:text-rose-300'
                 }`}
               >
                 {connectionStatus === 'connected' ? (
-                  <button
-                    type="button"
-                    onClick={() => setShowPresencePopover((p) => !p)}
-                    className="hover:underline text-left"
-                  >
-                    {activeCount} active now
-                  </button>
+                  typingUsers.some((u) => u.participantId !== participant.id) ? (
+                    <span className="text-emerald-600 dark:text-emerald-400 font-semibold truncate">
+                      {(() => {
+                        const others = typingUsers.filter((u) => u.participantId !== participant.id);
+                        return others.length === 1
+                          ? `${others[0].nickname} is typing…`
+                          : `${others.length} people typing…`;
+                      })()}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setShowPresencePopover((p) => !p)}
+                      className="hover:underline text-left"
+                    >
+                      {activeCount} active now
+                    </button>
+                  )
                 ) : connectionStatus === 'reconnecting' ? (
                   'Reconnecting…'
                 ) : (
@@ -696,8 +752,8 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
               aria-label="Search messages"
               className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
                 showSearch
-                  ? 'bg-primary/15 text-primary'
-                  : 'text-on-surface-variant hover:bg-surface-container hover:text-on-surface'
+                  ? 'bg-black/10 text-slate-900 dark:bg-white/20 dark:text-white'
+                  : 'text-slate-600 hover:bg-black/5 hover:text-slate-900 dark:text-white/80 dark:hover:bg-white/10 dark:hover:text-white'
               }`}
             >
               <span className="material-symbols-outlined text-[20px]">search</span>
@@ -707,7 +763,7 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
               type="button"
               onClick={handleOpenShareModal}
               title="Share Room Link"
-              className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
+              className="w-9 h-9 rounded-full flex items-center justify-center text-slate-600 hover:bg-black/5 hover:text-slate-900 dark:text-white/80 dark:hover:bg-white/10 dark:hover:text-white transition-colors"
             >
               <span className="material-symbols-outlined text-[20px]">share</span>
             </button>
@@ -718,7 +774,7 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
                 onClick={() => setShowPurgeModal(true)}
                 title="Delete Room for Everyone"
                 aria-label="Delete Room for Everyone"
-                className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface-variant hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
+                className="w-9 h-9 rounded-full flex items-center justify-center text-slate-600 hover:text-rose-600 hover:bg-rose-500/10 dark:text-white/80 dark:hover:text-rose-400 dark:hover:bg-rose-500/20 transition-colors"
               >
                 <span className="material-symbols-outlined text-[20px]">delete</span>
               </button>
@@ -728,7 +784,7 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
                 onClick={onLeaveRoom}
                 title="Leave Room"
                 aria-label="Leave Room"
-                className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface-variant hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
+                className="w-9 h-9 rounded-full flex items-center justify-center text-slate-600 hover:text-rose-600 hover:bg-rose-500/10 dark:text-white/80 dark:hover:text-rose-400 dark:hover:bg-rose-500/20 transition-colors"
               >
                 <span className="material-symbols-outlined text-[20px]">logout</span>
               </button>
@@ -869,10 +925,68 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
           onOpenShareModal={handleOpenShareModal}
         />
 
+        {/* P2P File Transfers Progress Strip */}
+        {fileTransfers.length > 0 && (
+          <div className="px-3 sm:px-5 pt-2 flex flex-col gap-1.5 flex-shrink-0 z-10">
+            {fileTransfers.map((ft) => (
+              <div
+                key={ft.id}
+                className="flex items-center gap-2.5 px-3 py-1.5 rounded-2xl bg-black/45 backdrop-blur-xl border border-white/15 text-xs text-white"
+              >
+                <span className="material-symbols-outlined text-[18px] text-sky-400 flex-shrink-0">
+                  {ft.direction === 'send' ? 'upload_file' : 'download'}
+                </span>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-white truncate">
+                      {ft.fileName} ({formatFileSize(ft.fileSize)})
+                    </span>
+                    <span className="text-[10px] text-white/75 flex-shrink-0">
+                      {ft.status === 'failed'
+                        ? ft.error || 'Failed'
+                        : ft.status === 'completed'
+                        ? ft.direction === 'send'
+                          ? `Sent to ${ft.peerNickname}`
+                          : `From ${ft.peerNickname}`
+                        : `${ft.progress}%`}
+                    </span>
+                  </div>
+                  {ft.status !== 'completed' && ft.status !== 'failed' && (
+                    <div className="w-full h-1 bg-white/15 rounded-full overflow-hidden mt-1">
+                      <div
+                        className="h-full bg-gradient-to-r from-[#0095f6] to-[#6366f1] transition-all duration-150"
+                        style={{ width: `${ft.progress}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+                {ft.status === 'completed' && ft.downloadUrl && (
+                  <a
+                    href={ft.downloadUrl}
+                    download={ft.fileName}
+                    className="px-2.5 py-1 rounded-full bg-[#0095f6] text-white text-[11px] font-semibold hover:bg-[#1aa3ff] flex-shrink-0"
+                  >
+                    Save
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => p2pRef.current?.dismiss(ft.id)}
+                  aria-label="Dismiss transfer"
+                  className="text-white/70 hover:text-white px-1 flex-shrink-0"
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Message Input Composer */}
         <MessageInput
           key={editingMessage?.id ?? 'composer'}
           onSendMessage={handleSendMessage}
+          onSendFile={handleSendFile}
           onSaveEdit={handleSaveEdit}
           onTypingChange={handleTypingChange}
           replyingTo={replyingTo}
