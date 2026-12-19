@@ -1,12 +1,21 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import { Navbar } from './components/Navbar';
 import { HomeView } from './components/HomeView';
-import { ChatRoomView } from './components/ChatRoomView';
-import { RoomExpiredView } from './components/RoomExpiredView';
-import { JoinPromptModal } from './components/JoinPromptModal';
-import { SupabaseConfigModal } from './components/SupabaseConfigModal';
 import { ChatService } from './services/chatService';
 import type { Room, Participant } from './types';
+
+const ChatRoomView = lazy(() =>
+  import('./components/ChatRoomView').then((m) => ({ default: m.ChatRoomView }))
+);
+const RoomExpiredView = lazy(() =>
+  import('./components/RoomExpiredView').then((m) => ({ default: m.RoomExpiredView }))
+);
+const JoinPromptModal = lazy(() =>
+  import('./components/JoinPromptModal').then((m) => ({ default: m.JoinPromptModal }))
+);
+const SupabaseConfigModal = lazy(() =>
+  import('./components/SupabaseConfigModal').then((m) => ({ default: m.SupabaseConfigModal }))
+);
 
 type AppState = 'home' | 'chat' | 'expired';
 
@@ -17,17 +26,25 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Invite link join prompt state
   const [promptToken, setPromptToken] = useState<string | null>(null);
   const [showSupabaseModal, setShowSupabaseModal] = useState(false);
   const [, setConfigVersion] = useState(0);
 
-  // Extract room token from URL (?room=tc-xxxx-xxxx or #tc-xxxx-xxxx)
+  const appStateRef = useRef<AppState>(appState);
+  useEffect(() => {
+    appStateRef.current = appState;
+  }, [appState]);
+
+  // Extract room token from URL (?room=tc-xxxx-xxxx, /room/tc-xxxx-xxxx, or #tc-xxxx-xxxx)
   const getUrlRoomToken = (): string | null => {
     try {
       const urlParams = new URLSearchParams(window.location.search);
       const queryRoom = urlParams.get('room');
       if (queryRoom) return ChatService.normalizeToken(queryRoom);
+
+      if (window.location.pathname.includes('/room/')) {
+        return ChatService.normalizeToken(window.location.pathname);
+      }
 
       const hash = window.location.hash.trim();
       if (hash) {
@@ -43,7 +60,7 @@ export default function App() {
   const handleUrlRoute = useCallback(async () => {
     const token = getUrlRoomToken();
     if (!token) {
-      if (appState !== 'home') {
+      if (appStateRef.current !== 'home') {
         setAppState('home');
         setCurrentRoom(null);
         setCurrentParticipant(null);
@@ -51,7 +68,6 @@ export default function App() {
       return;
     }
 
-    // Verify room validity
     setIsLoading(true);
     setError(null);
 
@@ -63,12 +79,17 @@ export default function App() {
         return;
       }
 
-      // Check if session already exists for this room
-      const savedSession = sessionStorage.getItem(`tempchat_session_${room.id}`);
+      let savedSession: string | null = null;
+      try {
+        savedSession = sessionStorage.getItem(`tempchat_session_${room.id}`);
+      } catch {
+        savedSession = null;
+      }
+
       if (savedSession) {
         try {
           const participant = JSON.parse(savedSession) as Participant;
-          if (participant && participant.room_id === room.id) {
+          if (participant && participant.room_id === room.id && participant.session_token) {
             setCurrentRoom(room);
             setCurrentParticipant(participant);
             setAppState('chat');
@@ -80,14 +101,13 @@ export default function App() {
         }
       }
 
-      // No session yet: open nickname prompt
       setPromptToken(token);
       setIsLoading(false);
     } catch {
       setAppState('expired');
       setIsLoading(false);
     }
-  }, [appState]);
+  }, []);
 
   useEffect(() => {
     void Promise.resolve().then(handleUrlRoute);
@@ -100,7 +120,6 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, [handleUrlRoute]);
 
-  // Create room action
   const handleCreateRoom = async (nickname: string, durationMinutes: number) => {
     setIsLoading(true);
     setError(null);
@@ -110,8 +129,7 @@ export default function App() {
       setCurrentParticipant(participant);
       setAppState('chat');
 
-      // Update URL without page reload
-      const newUrl = `${window.location.pathname}?room=${room.room_token}`;
+      const newUrl = `/?room=${room.room_token}`;
       window.history.pushState(null, '', newUrl);
     } catch (err: any) {
       setError(err.message || 'Failed to create temporary room');
@@ -121,10 +139,8 @@ export default function App() {
     }
   };
 
-  // Join room with code or from invite modal
   const handleJoinRoom = async (token: string, nickname?: string) => {
     if (!nickname) {
-      // Open modal if nickname wasn't provided directly
       setPromptToken(token);
       return;
     }
@@ -139,8 +155,7 @@ export default function App() {
       setPromptToken(null);
       setAppState('chat');
 
-      // Update URL
-      const newUrl = `${window.location.pathname}?room=${room.room_token}`;
+      const newUrl = `/?room=${room.room_token}`;
       window.history.pushState(null, '', newUrl);
     } catch (err: any) {
       setError(err.message || 'Room not found or expired');
@@ -150,28 +165,30 @@ export default function App() {
     }
   };
 
-  // Leave room action
-  const handleLeaveRoom = async () => {
+  const handleLeaveRoom = useCallback(async () => {
     if (currentRoom && currentParticipant) {
       await ChatService.leaveRoom(currentRoom, currentParticipant);
     }
     setCurrentRoom(null);
     setCurrentParticipant(null);
     setAppState('home');
-    window.history.pushState(null, '', window.location.pathname);
-  };
+    window.history.pushState(null, '', '/');
+  }, [currentRoom, currentParticipant]);
 
-  // Room expired action
-  const handleRoomExpired = async () => {
-    if (currentRoom) {
-      await ChatService.destroyRoom(currentRoom);
-    }
+  const handleRoomDeleted = useCallback(() => {
+    setCurrentRoom(null);
+    setCurrentParticipant(null);
+    setAppState('home');
+    window.history.pushState(null, '', '/');
+  }, []);
+
+  const handleRoomExpired = useCallback(() => {
     setCurrentRoom(null);
     setCurrentParticipant(null);
     setAppState('expired');
-  };
+  }, []);
 
-  const handleBackHome = async () => {
+  const handleBackHome = useCallback(async () => {
     if (currentRoom && currentParticipant) {
       await ChatService.leaveRoom(currentRoom, currentParticipant);
     }
@@ -180,18 +197,16 @@ export default function App() {
     setCurrentParticipant(null);
     setPromptToken(null);
     setError(null);
-    window.history.pushState(null, '', window.location.pathname);
-  };
+    window.history.pushState(null, '', '/');
+  }, [currentRoom, currentParticipant]);
 
   return (
     <div className="min-h-screen flex flex-col bg-m3-surface text-m3-on-surface transition-colors duration-200">
-      {/* Top Navigation */}
       <Navbar
         onOpenSupabaseModal={() => setShowSupabaseModal(true)}
         onHomeClick={handleBackHome}
       />
 
-      {/* Main Content Areas */}
       <main className="flex-1 flex flex-col">
         {appState === 'home' && (
           <HomeView
@@ -202,40 +217,51 @@ export default function App() {
           />
         )}
 
-        {appState === 'chat' && currentRoom && currentParticipant && (
-          <ChatRoomView
-            room={currentRoom}
-            participant={currentParticipant}
-            onLeaveRoom={handleLeaveRoom}
-            onRoomExpired={handleRoomExpired}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center pt-16 text-xs text-on-surface-variant">
+              Loading…
+            </div>
+          }
+        >
+          {appState === 'chat' && currentRoom && currentParticipant && (
+            <ChatRoomView
+              room={currentRoom}
+              participant={currentParticipant}
+              onLeaveRoom={handleLeaveRoom}
+              onRoomExpired={handleRoomExpired}
+              onRoomDeleted={handleRoomDeleted}
+            />
+          )}
 
-        {appState === 'expired' && (
-          <RoomExpiredView onBackHome={handleBackHome} />
-        )}
+          {appState === 'expired' && (
+            <RoomExpiredView onBackHome={handleBackHome} />
+          )}
+        </Suspense>
       </main>
 
-      {/* Join Prompt Modal (when arriving with direct ?room= link) */}
       {promptToken && (
-        <JoinPromptModal
-          roomToken={promptToken}
-          isLoading={isLoading}
-          error={error}
-          onJoin={(nick) => handleJoinRoom(promptToken, nick)}
-          onCancel={() => {
-            setPromptToken(null);
-            handleBackHome();
-          }}
-        />
+        <Suspense fallback={null}>
+          <JoinPromptModal
+            roomToken={promptToken}
+            isLoading={isLoading}
+            error={error}
+            onJoin={(nick) => handleJoinRoom(promptToken, nick)}
+            onCancel={() => {
+              setPromptToken(null);
+              handleBackHome();
+            }}
+          />
+        </Suspense>
       )}
 
-      {/* Supabase Configuration Modal */}
       {showSupabaseModal && (
-        <SupabaseConfigModal
-          onClose={() => setShowSupabaseModal(false)}
-          onConfigSaved={() => setConfigVersion(v => v + 1)}
-        />
+        <Suspense fallback={null}>
+          <SupabaseConfigModal
+            onClose={() => setShowSupabaseModal(false)}
+            onConfigSaved={() => setConfigVersion((v) => v + 1)}
+          />
+        </Suspense>
       )}
     </div>
   );

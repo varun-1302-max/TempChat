@@ -4,9 +4,13 @@ import { ThemeContext } from './context';
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [isDark, setIsDark] = useState<boolean>(() => {
-    const saved = localStorage.getItem('tempchat_dark_mode');
-    if (saved !== null) {
-      return saved === 'true';
+    try {
+      const saved = localStorage.getItem('tempchat_dark_mode');
+      if (saved !== null) {
+        return saved === 'true';
+      }
+    } catch {
+      // Ignore storage read error
     }
     return true; // Default dark
   });
@@ -15,12 +19,11 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   useEffect(() => {
     const root = document.documentElement;
-    if (isDark) {
-      root.classList.add('dark');
-      localStorage.setItem('tempchat_dark_mode', 'true');
-    } else {
-      root.classList.remove('dark');
-      localStorage.setItem('tempchat_dark_mode', 'false');
+    root.classList.toggle('dark', isDark);
+    try {
+      localStorage.setItem('tempchat_dark_mode', String(isDark));
+    } catch {
+      // Ignore storage write error
     }
   }, [isDark]);
 

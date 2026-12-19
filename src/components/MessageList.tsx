@@ -34,7 +34,7 @@ function formatTime(isoStr: string): string {
   }
 }
 
-export const MessageList: React.FC<MessageListProps> = ({
+export const MessageList: React.FC<MessageListProps> = React.memo(({
   messages,
   currentParticipant,
   typingUsers,
@@ -42,30 +42,35 @@ export const MessageList: React.FC<MessageListProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
-  // Auto-scroll on message or typing change
+  const otherTypingUsers = typingUsers.filter(
+    u => u.participantId !== currentParticipant.id
+  );
+  const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : '';
+  const hasTyping = otherTypingUsers.length > 0;
+
+  // Auto-scroll only when near bottom and a new message arrives or typing starts
   useEffect(() => {
-    if (!showScrollBottom) {
+    if (isNearBottomRef.current) {
       bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [messages, typingUsers, showScrollBottom]);
+  }, [lastMessageId, hasTyping]);
 
   const handleScroll = () => {
     if (!containerRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = containerRef.current;
     const isUp = scrollHeight - scrollTop - clientHeight > 100;
-    setShowScrollBottom(isUp);
+    isNearBottomRef.current = !isUp;
+    setShowScrollBottom(prev => (prev === isUp ? prev : isUp));
   };
 
   const scrollToBottom = () => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    isNearBottomRef.current = true;
     setShowScrollBottom(false);
   };
-
-  const otherTypingUsers = typingUsers.filter(
-    u => u.participantId !== currentParticipant.id
-  );
 
   return (
     <div className="relative flex-1 flex flex-col min-h-0 bg-surface">
@@ -203,4 +208,4 @@ export const MessageList: React.FC<MessageListProps> = ({
       )}
     </div>
   );
-};
+});

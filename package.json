@@ -11,19 +11,22 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "start": "node dist-server/index.js",
-    "test:e2e": "tsx scripts/verify-tempchat.ts"
+    "test:e2e": "tsx scripts/verify-tempchat.ts",
+    "test:server": "tsx scripts/verify-prod-server.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.115.0",
     "canvas-confetti": "^1.9.4",
     "lucide-react": "^1.41.0",
+    "qrcode": "^1.5.4",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "ws": "^8.21.3"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/canvas-confetti": "^1.9.0",
     "@types/node": "^24.13.3",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.4",
     "@types/ws": "^8.18.1",

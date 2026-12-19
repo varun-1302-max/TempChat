@@ -1,5 +1,4 @@
 import React, { useState } from 'react';
-import confetti from 'canvas-confetti';
 import { generateQrSvgUri } from '../services/qr';
 
 interface ShareModalProps {
@@ -13,12 +12,13 @@ export const ShareModal: React.FC<ShareModalProps> = ({ roomToken, onClose }) =>
   const [showQr, setShowQr] = useState(false);
 
   const fullUrl = `${window.location.origin}${window.location.pathname}?room=${roomToken}`;
-  const qrUri = generateQrSvgUri(fullUrl);
+  const qrUri = showQr ? generateQrSvgUri(fullUrl) : '';
 
   const handleCopyLink = async () => {
     try {
       await navigator.clipboard.writeText(fullUrl);
       setCopiedLink(true);
+      const { default: confetti } = await import('canvas-confetti');
       confetti({
         particleCount: 35,
         spread: 55,

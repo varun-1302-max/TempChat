@@ -10,5 +10,5 @@
     "esModuleInterop": true,
     "types": ["node", "ws"]
   },
-  "include": ["server/index.ts"]
+  "include": ["server/index.ts", "server/core.ts"]
 }

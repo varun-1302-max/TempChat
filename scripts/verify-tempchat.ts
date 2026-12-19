@@ -57,6 +57,7 @@ async function runTests() {
   // Dynamically import chatService after globals are ready
   const { ChatService } = await import('../src/services/chatService.ts');
   const { generateRoomToken, formatTimeRemaining, sanitizeMessage } = await import('../src/services/crypto.ts');
+  const { generateQrSvgUri } = await import('../src/services/qr.ts');
 
   console.log('==============================================');
   console.log('🧪 Starting TempChat Core Engine Tests');
@@ -230,6 +231,26 @@ async function runTests() {
     }
   }
   assert(fakeJoinFailed, 'Unauthorized join to fake room blocked with expired/not found');
+
+  // Offline QR Privacy Test (confirm zero external network calls)
+  console.log('\n--- Testing Offline Local QR Code Generation ---');
+  const originalFetch = globalThis.fetch;
+  let fetchCalled = false;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    throw new Error('Unexpected network request during QR generation');
+  }) as typeof fetch;
+  try {
+    const inviteUrl = 'https://tempchat.example/?room=tc-a4b2-9x1z';
+    const qrUri = generateQrSvgUri(inviteUrl);
+    const decodedSvg = decodeURIComponent(qrUri.replace('data:image/svg+xml;charset=utf-8,', ''));
+    assert(qrUri.startsWith('data:image/svg+xml;charset=utf-8,'), 'QR generated as local SVG data URI');
+    assert(!qrUri.includes('qrserver.com') && !/^https?:/.test(qrUri), 'QR contains no external URL');
+    assert(decodedSvg.includes('<svg') && decodedSvg.includes('<path d="M'), 'QR SVG contains valid vector path modules');
+    assert(!fetchCalled, 'QR generation made zero network requests');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 
   // Clean subscriptions
   unsubBob();

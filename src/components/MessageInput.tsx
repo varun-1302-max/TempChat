@@ -8,7 +8,7 @@ interface MessageInputProps {
 
 const COMMON_EMOJIS = ['👋', '😊', '❤️', '👍', '🔥', '🎉', '😂', '✨'];
 
-export const MessageInput: React.FC<MessageInputProps> = ({
+export const MessageInput: React.FC<MessageInputProps> = React.memo(({
   onSendMessage,
   onTypingChange,
   disabled = false,
@@ -19,6 +19,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const typingTimeoutRef = useRef<number | null>(null);
+  const lastTypingEmitRef = useRef<number>(0);
 
   // Cleanup typing timeout on unmount
   useEffect(() => {
@@ -26,19 +27,27 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       if (typingTimeoutRef.current) {
         window.clearTimeout(typingTimeoutRef.current);
       }
+      if (lastTypingEmitRef.current > 0) {
+        onTypingChange(false);
+      }
     };
-  }, []);
+  }, [onTypingChange]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setContent(e.target.value);
     setRateLimitError(null);
 
-    // Notify typing
-    onTypingChange(true);
+    // Throttle typing notifications to at most once every 1200ms
+    const now = Date.now();
+    if (now - lastTypingEmitRef.current >= 1200) {
+      lastTypingEmitRef.current = now;
+      onTypingChange(true);
+    }
     if (typingTimeoutRef.current) {
       window.clearTimeout(typingTimeoutRef.current);
     }
     typingTimeoutRef.current = window.setTimeout(() => {
+      lastTypingEmitRef.current = 0;
       onTypingChange(false);
     }, 1500);
   };
@@ -50,7 +59,10 @@ export const MessageInput: React.FC<MessageInputProps> = ({
     if (typingTimeoutRef.current) {
       window.clearTimeout(typingTimeoutRef.current);
     }
-    onTypingChange(false);
+    if (lastTypingEmitRef.current > 0) {
+      lastTypingEmitRef.current = 0;
+      onTypingChange(false);
+    }
     setShowEmojiPicker(false);
 
     try {
@@ -165,4 +177,4 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       </form>
     </div>
   );
-};
+});

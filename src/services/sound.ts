@@ -8,9 +8,13 @@ class SoundEffects {
   private soundEnabled = true;
 
   constructor() {
-    const saved = localStorage.getItem('tempchat_sound_enabled');
-    if (saved !== null) {
-      this.soundEnabled = saved === 'true';
+    try {
+      const saved = localStorage.getItem('tempchat_sound_enabled');
+      if (saved !== null) {
+        this.soundEnabled = saved === 'true';
+      }
+    } catch {
+      // Storage unavailable (restricted context / Node)
     }
   }
 
@@ -20,7 +24,11 @@ class SoundEffects {
 
   public toggle(): boolean {
     this.soundEnabled = !this.soundEnabled;
-    localStorage.setItem('tempchat_sound_enabled', String(this.soundEnabled));
+    try {
+      localStorage.setItem('tempchat_sound_enabled', String(this.soundEnabled));
+    } catch {
+      // Ignore storage write error
+    }
     return this.soundEnabled;
   }
 

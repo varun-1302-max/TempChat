@@ -1,140 +1,444 @@
+import http from 'http';
+import { spawn, type ChildProcess } from 'child_process';
 import { WebSocket } from 'ws';
+import { createTempChatCore } from '../server/core.ts';
 
 const PORT = Number(process.env.PORT) || 3847;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const WS_URL = `ws://127.0.0.1:${PORT}`;
 
+let passed = 0;
+let failed = 0;
+
+function assert(cond: boolean, name: string) {
+  if (cond) {
+    console.log(`  ✅ PASS: ${name}`);
+    passed++;
+  } else {
+    console.error(`  ❌ FAIL: ${name}`);
+    failed++;
+  }
+}
+
+async function waitForServer(url: string, timeoutMs = 5000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`${url}/api/health`);
+      if (res.ok) return;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error('Production server did not become healthy in time');
+}
+
+function connectAuthedWs(
+  roomId: string,
+  participantId: string,
+  sessionToken: string,
+  baseWsUrl = WS_URL
+): Promise<WebSocket> {
+  return new Promise((resolve, reject) => {
+    // No sessionToken in URL query string
+    const ws = new WebSocket(`${baseWsUrl}/tempchat-ws`);
+    const t = setTimeout(() => {
+      ws.terminate();
+      reject(new Error('WS auth timeout'));
+    }, 4000);
+    ws.once('open', () => {
+      ws.send(JSON.stringify({ type: 'AUTH', roomId, participantId, sessionToken }));
+    });
+    const onMsg = (raw: Buffer) => {
+      try {
+        const d = JSON.parse(raw.toString());
+        if (d.type === 'AUTH_OK') {
+          clearTimeout(t);
+          ws.off('message', onMsg);
+          resolve(ws);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    ws.on('message', onMsg);
+    ws.once('close', (code) => {
+      clearTimeout(t);
+      reject(new Error(`WS closed before AUTH_OK (${code})`));
+    });
+    ws.once('error', (err) => {
+      clearTimeout(t);
+      reject(err);
+    });
+  });
+}
+
+function rawGet(path: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: PORT, path, method: 'GET' }, (res) => {
+      let body = '';
+      res.on('data', (c) => (body += c));
+      res.on('end', () => resolve({ status: res.statusCode || 0, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 async function verify() {
   console.log('====================================================');
-  console.log(`🧪 Verifying TempChat Production Server on port ${PORT}`);
+  console.log(`🧪 TempChat Phase 1 Production Server Verification`);
   console.log('====================================================\n');
 
-  let passed = 0;
-  let failed = 0;
+  const child: ChildProcess = spawn(process.execPath, ['dist-server/index.js'], {
+    env: { ...process.env, PORT: String(PORT) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 
-  function assert(cond: boolean, name: string) {
-    if (cond) {
-      console.log(`  ✅ PASS: ${name}`);
-      passed++;
-    } else {
-      console.error(`  ❌ FAIL: ${name}`);
-      failed++;
+  try {
+    await waitForServer(BASE_URL);
+
+    // 1. Health, Headers, Compression, ETag, Cache-Control, SPA routing
+    console.log('1. Static Serving, Compression, ETag & Security Headers...');
+    const healthRes = await fetch(`${BASE_URL}/api/health`);
+    assert(healthRes.status === 200, 'GET /api/health returns 200');
+    const health = await healthRes.json();
+    assert(health.status === 'ok' && typeof health.memory?.rssMB === 'number', `Health reports RSS=${health.memory?.rssMB}MB, heap=${health.memory?.heapUsedMB}MB`);
+
+    const rootRes = await fetch(`${BASE_URL}/`, { headers: { 'Accept-Encoding': 'gzip' } });
+    assert(rootRes.status === 200, 'GET / returned HTTP 200 OK');
+    assert(rootRes.headers.get('cache-control') === 'no-cache', 'index.html Cache-Control is no-cache');
+    assert(rootRes.headers.get('x-content-type-options') === 'nosniff', 'X-Content-Type-Options: nosniff set');
+    assert(rootRes.headers.get('x-frame-options') === 'DENY', 'X-Frame-Options: DENY set');
+    assert(rootRes.headers.get('referrer-policy') === 'no-referrer', 'Referrer-Policy: no-referrer set');
+    const csp = rootRes.headers.get('content-security-policy') || '';
+    assert(Boolean(csp) && !csp.includes('qrserver.com'), 'Content-Security-Policy set and excludes qrserver.com');
+    const etag = rootRes.headers.get('etag');
+    assert(Boolean(etag), 'index.html includes ETag');
+    const rootHtml = await rootRes.text();
+    assert(rootHtml.includes('<div id="root"></div>'), 'GET / delivers React SPA root');
+
+    if (etag) {
+      const notMod = await fetch(`${BASE_URL}/`, { headers: { 'If-None-Match': etag } });
+      assert(notMod.status === 304, 'ETag If-None-Match returns 304 Not Modified');
     }
-  }
 
-  // 1. Verify Root HTML
-  console.log('1. Testing HTTP Server & SPA HTML Delivery...');
-  const rootRes = await fetch(`${BASE_URL}/`);
-  assert(rootRes.status === 200, 'GET / returned HTTP 200 OK');
-  const rootHtml = await rootRes.text();
-  assert(rootHtml.includes('<div id="root"></div>'), 'GET / delivers React SPA root container');
-  assert(rootHtml.includes('TempChat'), 'GET / delivers TempChat HTML document');
+    const assetMatch = rootHtml.match(/\/assets\/[^"]+\.js/);
+    if (assetMatch) {
+      const assetRes = await new Promise<{ status: number; enc: string | undefined; cc: string | undefined }>((resolve, reject) => {
+        http.get(
+          { host: '127.0.0.1', port: PORT, path: assetMatch[0], headers: { 'Accept-Encoding': 'gzip' } },
+          (res) => {
+            res.resume();
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode || 0,
+                enc: res.headers['content-encoding'],
+                cc: res.headers['cache-control'],
+              })
+            );
+          }
+        ).on('error', reject);
+      });
+      assert(assetRes.status === 200 && assetRes.enc === 'gzip', `Hashed JS served with gzip (${assetMatch[0]})`);
+      assert(Boolean(assetRes.cc?.includes('immutable')), 'Hashed JS cached as immutable');
+    }
 
-  // 2. Testing SPA route fallback
-  const spaRes = await fetch(`${BASE_URL}/room/tc-demo-test`);
-  assert(spaRes.status === 200, 'GET /room/:token falls back to index.html (SPA routing)');
+    const spaRes = await fetch(`${BASE_URL}/room/tc-demo-test`);
+    assert(spaRes.status === 200 && (await spaRes.text()).includes('<div id="root"></div>'), 'SPA fallback works for /room/:token');
 
-  // 3. Testing POST /api/rooms
-  console.log('\n2. Testing REST API Endpoints...');
-  const createRes = await fetch(`${BASE_URL}/api/rooms`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ nickname: 'Alice', durationMinutes: 30 }),
-  });
-  assert(createRes.status === 201, 'POST /api/rooms returned HTTP 201 Created');
-  const createData = await createRes.json();
-  assert(createData.room && createData.room.room_token.startsWith('tc-'), `Room token generated: ${createData.room?.room_token}`);
-  assert(createData.participant && createData.participant.nickname === 'Alice', 'Creator participant registered');
+    const missingAsset = await fetch(`${BASE_URL}/assets/does-not-exist.js`);
+    assert(missingAsset.status === 404, 'Missing static asset with extension returns 404 (not index.html)');
 
-  const room = createData.room;
-  const alice = createData.participant;
+    // 2. Path Traversal Security
+    console.log('\n2. Path Traversal Security...');
+    const trav1 = await rawGet('/../../package.json');
+    assert(trav1.status === 403 || trav1.status === 404, `Path traversal /../../package.json blocked (${trav1.status})`);
+    const trav2 = await rawGet('/%2e%2e/%2e%2e/package.json');
+    assert(trav2.status === 403 || trav2.status === 404, `Encoded traversal blocked (${trav2.status})`);
+    const trav3 = await rawGet('/..\\..\\package.json');
+    assert(trav3.status === 403 || trav3.status === 404, `Backslash traversal blocked (${trav3.status})`);
+    assert(!trav1.body.includes('"dependencies"') && !trav2.body.includes('"dependencies"'), 'package.json contents never exposed');
 
-  // 4. Testing GET /api/rooms/:token
-  const getRoomRes = await fetch(`${BASE_URL}/api/rooms/${room.room_token}`);
-  assert(getRoomRes.status === 200, `GET /api/rooms/${room.room_token} successfully resolved room`);
-
-  // 5. Testing POST /api/rooms/:token/join
-  const joinRes = await fetch(`${BASE_URL}/api/rooms/${room.room_token}/join`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ nickname: 'Bob' }),
-  });
-  assert(joinRes.status === 200, 'POST /api/rooms/:token/join registered Bob');
-  const joinData = await joinRes.json();
-  const bob = joinData.participant;
-
-  // 6. Testing WebSocket Realtime Connection
-  console.log('\n3. Testing WebSocket Real-Time Endpoint (/tempchat-ws)...');
-  const wsAlice = new WebSocket(`${WS_URL}/tempchat-ws?roomId=${room.id}&participantId=${alice.id}&nickname=Alice`);
-  const wsBob = new WebSocket(`${WS_URL}/tempchat-ws?roomId=${room.id}&participantId=${bob.id}&nickname=Bob`);
-
-  let aliceWsOpened = false;
-  let bobWsOpened = false;
-  let bobReceivedMessage: any = null;
-
-  await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('WebSocket connection timed out')), 5000);
-
-    wsAlice.on('open', () => {
-      aliceWsOpened = true;
-      if (bobWsOpened) {
-        clearTimeout(timeout);
-        resolve();
-      }
+    // 3. Input Validation & Body Limit
+    console.log('\n3. Validation & Request Body Size Limits...');
+    const badDur = await fetch(`${BASE_URL}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nickname: 'Alice', durationMinutes: -10 }),
     });
+    assert(badDur.status === 400, 'Negative duration rejected with 400');
 
-    wsBob.on('open', () => {
-      bobWsOpened = true;
-      if (aliceWsOpened) {
-        clearTimeout(timeout);
-        resolve();
-      }
+    const hugeDur = await fetch(`${BASE_URL}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nickname: 'Alice', durationMinutes: 999999 }),
     });
+    assert(hugeDur.status === 400, 'Excessive duration (>1440m) rejected with 400');
 
-    wsBob.on('message', (raw) => {
-      try {
-        const data = JSON.parse(raw.toString());
-        if (data.type === 'MESSAGE') {
-          bobReceivedMessage = data.message;
+    const bigBody = JSON.stringify({ nickname: 'Alice', pad: 'x'.repeat(25_000) });
+    const bigRes = await fetch(`${BASE_URL}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bigBody,
+    });
+    assert(bigRes.status === 413, `Oversized body (>16KB) rejected with 413 (got ${bigRes.status})`);
+
+    // 4. Room Creation, Auth & Session Validation
+    console.log('\n4. REST API Auth, Multi-Client WS Sync & Latency...');
+    const createRes = await fetch(`${BASE_URL}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nickname: 'Alice\u0000', durationMinutes: 30 }),
+    });
+    assert(createRes.status === 201, 'POST /api/rooms returned 201');
+    const { room, participant: alice } = await createRes.json();
+    assert(alice.nickname === 'Alice', 'Server sanitized control chars from nickname');
+
+    const joinRes = await fetch(`${BASE_URL}/api/rooms/${room.room_token}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nickname: 'Bob' }),
+    });
+    assert(joinRes.status === 200, 'Bob joined room');
+    const { participant: bob } = await joinRes.json();
+
+    // Unauthenticated access blocked
+    const unauthMsg = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ participantId: alice.id, nickname: 'Spoofed', content: 'hi' }),
+    });
+    assert(unauthMsg.status === 401, 'Unauthenticated POST /messages rejected with 401');
+
+    const unauthGet = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages`);
+    assert(unauthGet.status === 401, 'Unauthenticated GET /messages rejected with 401');
+
+    const unauthDel = await fetch(`${BASE_URL}/api/rooms/${room.id}`, { method: 'DELETE' });
+    assert(unauthDel.status === 401, 'Unauthenticated DELETE /api/rooms/:id rejected with 401');
+
+    // Cross-participant identity spoof blocked
+    const spoofMsg = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Session-Token': bob.session_token,
+      },
+      body: JSON.stringify({ participantId: alice.id, content: 'I am Alice' }),
+    });
+    assert(spoofMsg.status === 401, 'Cross-participant spoofing rejected with 401');
+
+    // First-frame WS auth rejects invalid token and non-AUTH messages
+    const unauthWsCode = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`${WS_URL}/tempchat-ws`);
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'AUTH', roomId: room.id, participantId: alice.id, sessionToken: 'bad' }));
+      });
+      ws.on('close', (code) => resolve(code));
+      ws.on('error', () => {});
+    });
+    assert(unauthWsCode === 4001, `Unauthenticated WS AUTH rejected with close code 4001 (got ${unauthWsCode})`);
+
+    const nonAuthWsCode = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`${WS_URL}/tempchat-ws`);
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'TYPING', isTyping: true }));
+      });
+      ws.on('close', (code) => resolve(code));
+      ws.on('error', () => {});
+    });
+    assert(nonAuthWsCode === 4001, `Non-AUTH first WS frame rejected with close code 4001 (got ${nonAuthWsCode})`);
+
+    // Valid first-frame WS connections for Alice & Bob (no token in URL)
+    const wsAlice = await connectAuthedWs(room.id, alice.id, alice.session_token);
+    let wsBob = await connectAuthedWs(room.id, bob.id, bob.session_token);
+
+    // Typing merge check (Alice + Bob typing simultaneously; Alice stops -> Bob remains)
+    const typingStates: any[] = [];
+    const aliceTypingPromise = new Promise<void>((resolve) => {
+      wsAlice.on('message', (raw) => {
+        const d = JSON.parse(raw.toString());
+        if (d.type === 'TYPING') {
+          typingStates.push(d.typingUsers);
+          if (typingStates.length >= 3) resolve();
         }
-      } catch {}
+      });
     });
-  });
 
-  assert(aliceWsOpened && bobWsOpened, 'Both Alice and Bob WebSockets connected successfully');
+    wsAlice.send(JSON.stringify({ type: 'TYPING', isTyping: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    wsBob.send(JSON.stringify({ type: 'TYPING', isTyping: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    wsAlice.send(JSON.stringify({ type: 'TYPING', isTyping: false }));
+    await Promise.race([aliceTypingPromise, new Promise((r) => setTimeout(r, 500))]);
+    const lastTyping = typingStates[typingStates.length - 1] || [];
+    assert(
+      lastTyping.length === 1 && lastTyping[0].participantId === bob.id,
+      'Typing stop does not clobber another typing participant'
+    );
 
-  // 7. Testing Real-time Message broadcast via POST /api/rooms/:id/messages
-  console.log('\n4. Testing Real-Time Message Synchronization...');
-  const msgRes = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      participantId: alice.id,
-      nickname: alice.nickname,
-      content: 'Hello Bob via production server!',
-    }),
-  });
-  assert(msgRes.status === 201, 'Alice posted message via REST API');
+    // Measure REST -> WS delivery latency
+    const receivedLatencies: number[] = [];
+    let bobMsgCount = 0;
+    const msgPromise = new Promise<void>((resolve) => {
+      wsBob.on('message', (raw) => {
+        const d = JSON.parse(raw.toString());
+        if (d.type === 'MESSAGE') {
+          bobMsgCount++;
+          if (d.message?.content === 'Latency ping') resolve();
+        }
+      });
+    });
 
-  // Wait for WebSocket delivery
-  await new Promise((r) => setTimeout(r, 100));
+    const sendStart = performance.now();
+    const postRes = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Session-Token': alice.session_token,
+      },
+      body: JSON.stringify({
+        participantId: alice.id,
+        nickname: 'ShouldBeIgnored',
+        content: 'Latency ping',
+      }),
+    });
+    const sentMsg = await postRes.json();
+    await msgPromise;
+    receivedLatencies.push(performance.now() - sendStart);
+    assert(postRes.status === 201 && bobMsgCount === 1, 'Bob received Alice message via WS');
+    assert(sentMsg.nickname === 'Alice', 'Server enforces stored nickname (prevents spoofing)');
+    console.log(`  ℹ️  Measured REST->WS delivery latency: ${receivedLatencies[0].toFixed(2)} ms`);
 
-  assert(
-    bobReceivedMessage !== null && bobReceivedMessage.content === 'Hello Bob via production server!',
-    'Bob received Alice message in real time via /tempchat-ws WebSocket'
-  );
+    // 5. WebSocket Reconnect + Missed Message Catch-up
+    console.log('\n5. WebSocket Reconnect & Missed Message Catch-up...');
+    const sinceIso = sentMsg.created_at;
+    wsBob.close(1000, 'Simulated drop');
+    await new Promise((r) => setTimeout(r, 100));
 
-  // Clean up
-  wsAlice.close();
-  wsBob.close();
+    await fetch(`${BASE_URL}/api/rooms/${room.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': alice.session_token },
+      body: JSON.stringify({ participantId: alice.id, content: 'Missed while offline' }),
+    });
 
-  console.log('\n====================================================');
-  console.log(`📊 Production Server Verification: ${passed} Passed, ${failed} Failed`);
-  console.log('====================================================');
+    wsBob = await connectAuthedWs(room.id, bob.id, bob.session_token);
+    const missedRes = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages?since=${encodeURIComponent(sinceIso)}`, {
+      headers: { 'X-Session-Token': bob.session_token },
+    });
+    const missed = await missedRes.json();
+    assert(
+      Array.isArray(missed) && missed.some((m: any) => m.content === 'Missed while offline'),
+      'Missed message recovered via ?since= catch-up after reconnect'
+    );
 
-  if (failed > 0) {
-    process.exit(1);
+    // 6. Server-side Rate Limiting (5 messages / 3s)
+    console.log('\n6. Server-Side Rate Limiting...');
+    let hit429 = false;
+    for (let i = 0; i < 6; i++) {
+      const r = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': bob.session_token },
+        body: JSON.stringify({ participantId: bob.id, content: `rate test ${i}` }),
+      });
+      if (r.status === 429) hit429 = true;
+    }
+    assert(hit429, 'Server rate limiter returned 429 after burst');
+
+    // 7. Room Delete closes all sockets
+    console.log('\n7. Room Deletion & Socket Cleanup...');
+    const bobClosedOnDel = new Promise<number>((resolve) => {
+      wsBob.once('close', (code) => resolve(code));
+    });
+    const delRes = await fetch(`${BASE_URL}/api/rooms/${room.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Session-Token': alice.session_token },
+    });
+    assert(delRes.status === 200, 'Authenticated DELETE /api/rooms/:id succeeded');
+    const delCode = await bobClosedOnDel;
+    assert(delCode === 4000, `Room delete closed active WS with code 4000 (got ${delCode})`);
+    wsAlice.close();
+
+    // 8. Core Unit Tests: Expiry, Heartbeat, Disconnect Grace Cleanup
+    console.log('\n8. Core Heartbeat, Expiry & Participant Grace Cleanup...');
+    const core = createTempChatCore({
+      heartbeatIntervalMs: 80,
+      disconnectGraceMs: 120,
+      cleanupIntervalMs: 60,
+      minDurationMinutes: 0.005, // ~300ms for test only
+    });
+    const testSrv = http.createServer(async (req, res) => {
+      await core.handleApiRequest(req, res);
+    });
+    testSrv.on('upgrade', (req, socket, head) => {
+      if (!core.handleUpgrade(req, socket, head)) socket.destroy();
+    });
+    await new Promise<void>((resolve) => testSrv.listen(0, '127.0.0.1', resolve));
+    const addr = testSrv.address() as { port: number };
+    const tBase = `http://127.0.0.1:${addr.port}`;
+    const tWs = `ws://127.0.0.1:${addr.port}`;
+
+    try {
+      const c1 = await (await fetch(`${tBase}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'HB', durationMinutes: 10 }),
+      })).json();
+      const s1 = await connectAuthedWs(c1.room.id, c1.participant.id, c1.participant.session_token, tWs);
+      let pingReceived = false;
+      s1.on('ping', () => {
+        pingReceived = true;
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      assert(pingReceived, 'WebSocket heartbeat ping received from server');
+
+      // Disconnect grace cleanup
+      s1.close();
+      await new Promise((r) => setTimeout(r, 40));
+      assert(core.stats().rooms === 1, 'Room still active immediately after disconnect');
+      await new Promise((r) => setTimeout(r, 200));
+      const checkAfterGrace = await fetch(`${tBase}/api/rooms/${c1.room.id}/messages`, {
+        headers: { 'X-Session-Token': c1.participant.session_token },
+      });
+      assert(checkAfterGrace.status === 401, 'Participant removed after disconnect grace period elapsed');
+
+      // Auto-expiry closes WS & cleans maps
+      const c2 = await (await fetch(`${tBase}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'Exp', durationMinutes: 0.005 }),
+      })).json();
+      const s2 = await connectAuthedWs(c2.room.id, c2.participant.id, c2.participant.session_token, tWs);
+      let gotExpired = false;
+      const closedExpired = new Promise<number>((resolve) => {
+        s2.on('message', (raw) => {
+          if (JSON.parse(raw.toString()).type === 'EXPIRED') gotExpired = true;
+        });
+        s2.on('close', (code) => resolve(code));
+      });
+      const expCode = await closedExpired;
+      assert(gotExpired && expCode === 4000, `Room expiry broadcast EXPIRED and closed socket (${expCode})`);
+      // c1 is still active (10m TTL); c2 must be completely purged from rooms, token index, and sockets
+      assert(core.stats().rooms === 1 && core.stats().tokens === 1 && core.stats().socketRooms === 0, 'Expired room/token/socket maps cleaned immediately');
+    } finally {
+      await core.close();
+      await new Promise<void>((resolve) => testSrv.close(() => resolve()));
+    }
+
+    // Final health check memory
+    const endHealth = await (await fetch(`${BASE_URL}/api/health`)).json();
+    console.log(`  ℹ️  Server after tests: rooms=${endHealth.rooms}, sockets=${endHealth.sockets}, rss=${endHealth.memory.rssMB}MB, heap=${endHealth.memory.heapUsedMB}MB`);
+
+    console.log('\n====================================================');
+    console.log(`📊 Phase 1 Server Verification: ${passed} Passed, ${failed} Failed`);
+    console.log('====================================================');
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise<void>((resolve) => child.once('exit', () => resolve()));
   }
+
+  if (failed > 0) process.exit(1);
 }
 
 verify().catch((err) => {

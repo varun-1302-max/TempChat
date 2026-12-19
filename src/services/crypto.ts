@@ -5,19 +5,20 @@
 // Generate an unpredictable, URL-safe room token: e.g. tc-a7f3-9d2e
 export function generateRoomToken(): string {
   const chars = '23456789abcdefghjkmnpqrstuvwxyz'; // removed easily confused characters: 0, o, 1, l, i
-  const array = new Uint8Array(8);
-  crypto.getRandomValues(array);
-  
-  let part1 = '';
-  let part2 = '';
-  for (let i = 0; i < 4; i++) {
-    part1 += chars[array[i] % chars.length];
+  const limit = 256 - (256 % chars.length); // rejection sampling avoids modulo bias
+  const picked: string[] = [];
+  const buf = new Uint8Array(16);
+
+  while (picked.length < 8) {
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length && picked.length < 8; i++) {
+      if (buf[i] < limit) {
+        picked.push(chars[buf[i] % chars.length]);
+      }
+    }
   }
-  for (let i = 4; i < 8; i++) {
-    part2 += chars[array[i] % chars.length];
-  }
-  
-  return `tc-${part1}-${part2}`;
+
+  return `tc-${picked.slice(0, 4).join('')}-${picked.slice(4, 8).join('')}`;
 }
 
 // Generate unpredictable session token for participant authorization
