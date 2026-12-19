@@ -218,6 +218,12 @@ async function verify() {
     const unauthDel = await fetch(`${BASE_URL}/api/rooms/${room.id}`, { method: 'DELETE' });
     assert(unauthDel.status === 401, 'Unauthenticated DELETE /api/rooms/:id rejected with 401');
 
+    const nonOwnerDel = await fetch(`${BASE_URL}/api/rooms/${room.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Session-Token': bob.session_token },
+    });
+    assert(nonOwnerDel.status === 403, 'Non-owner DELETE /api/rooms/:id rejected with 403');
+
     // Cross-participant identity spoof blocked
     const spoofMsg = await fetch(`${BASE_URL}/api/rooms/${room.id}/messages`, {
       method: 'POST',
@@ -448,13 +454,14 @@ async function verify() {
     assert(delCode === 4000, `Room delete closed active WS with code 4000 (got ${delCode})`);
     wsAlice.close();
 
-    // 8. Core Unit Tests: Expiry, Heartbeat, Disconnect Grace Cleanup
-    console.log('\n8. Core Heartbeat, Expiry & Participant Grace Cleanup...');
+    // 8. Core Heartbeat, Expiry, Ownership Transfer, Kick, Burn on Exit & Rate Limits
+    console.log('\n8. Core Heartbeat, Ownership Transfer, Kick, Burn on Exit & Rate Limits...');
     const core = createTempChatCore({
       heartbeatIntervalMs: 80,
       disconnectGraceMs: 120,
       cleanupIntervalMs: 60,
       minDurationMinutes: 0.005, // ~300ms for test only
+      trustProxy: false,
     });
     const testSrv = http.createServer(async (req, res) => {
       await core.handleApiRequest(req, res);
@@ -471,7 +478,7 @@ async function verify() {
       const c1 = await (await fetch(`${tBase}/api/rooms`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ nickname: 'HB', durationMinutes: 10 }),
+        body: JSON.stringify({ nickname: 'HB', durationMinutes: 10, burnOnExit: false }),
       })).json();
       const s1 = await connectAuthedWs(c1.room.id, c1.participant.id, c1.participant.session_token, tWs);
       let pingReceived = false;
@@ -481,7 +488,7 @@ async function verify() {
       await new Promise((r) => setTimeout(r, 200));
       assert(pingReceived, 'WebSocket heartbeat ping received from server');
 
-      // Disconnect grace cleanup
+      // Disconnect grace cleanup (burnOnExit=false keeps room)
       s1.close();
       await new Promise((r) => setTimeout(r, 40));
       assert(core.stats().rooms === 1, 'Room still active immediately after disconnect');
@@ -490,6 +497,128 @@ async function verify() {
         headers: { 'X-Session-Token': c1.participant.session_token },
       });
       assert(checkAfterGrace.status === 401, 'Participant removed after disconnect grace period elapsed');
+
+      // Burn on Exit: last participant disconnects unexpectedly -> room destroyed after grace
+      const cBurn = await (await fetch(`${tBase}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'Solo', durationMinutes: 10, burnOnExit: true }),
+      })).json();
+      const sBurn = await connectAuthedWs(cBurn.room.id, cBurn.participant.id, cBurn.participant.session_token, tWs);
+      sBurn.close();
+      await new Promise((r) => setTimeout(r, 220));
+      const burnLookup = await fetch(`${tBase}/api/rooms/${cBurn.room.room_token}`);
+      assert(burnLookup.status === 404, 'burnOnExit destroyed room after last participant grace expiry');
+
+      // Owner kick + session revocation + WS 4003 + ownership transfer + manual leave burn
+      const cMod = await (await fetch(`${tBase}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'Owner', durationMinutes: 10, burnOnExit: true, typingEnabled: false }),
+      })).json();
+      const jGuest1 = await (await fetch(`${tBase}/api/rooms/${cMod.room.room_token}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'Guest1' }),
+      })).json();
+      const jGuest2 = await (await fetch(`${tBase}/api/rooms/${cMod.room.room_token}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: 'Guest2' }),
+      })).json();
+
+      const wsOwner = await connectAuthedWs(cMod.room.id, cMod.participant.id, cMod.participant.session_token, tWs);
+      const wsG1 = await connectAuthedWs(cMod.room.id, jGuest1.participant.id, jGuest1.participant.session_token, tWs);
+      const wsG2 = await connectAuthedWs(cMod.room.id, jGuest2.participant.id, jGuest2.participant.session_token, tWs);
+
+      // Typing suppressed when typingEnabled: false
+      let gotSuppressedTyping = false;
+      wsG2.on('message', (raw) => {
+        if (JSON.parse(raw.toString()).type === 'TYPING') gotSuppressedTyping = true;
+      });
+      wsOwner.send(JSON.stringify({ type: 'TYPING', isTyping: true }));
+      await new Promise((r) => setTimeout(r, 80));
+      assert(!gotSuppressedTyping, 'typingEnabled: false suppresses typing broadcasts');
+
+      // Non-owner kick blocked (403)
+      const badKick = await fetch(`${tBase}/api/rooms/${cMod.room.id}/participants/${jGuest2.participant.id}/remove`, {
+        method: 'POST',
+        headers: { 'X-Session-Token': jGuest1.participant.session_token },
+      });
+      assert(badKick.status === 403, 'Non-owner kick rejected with 403');
+
+      // Owner kicks Guest1 -> WS closes 4003, REST & WS reuse blocked
+      const g1Closed = new Promise<number>((resolve) => wsG1.once('close', (code) => resolve(code)));
+      const kickRes = await fetch(`${tBase}/api/rooms/${cMod.room.id}/participants/${jGuest1.participant.id}/remove`, {
+        method: 'POST',
+        headers: { 'X-Session-Token': cMod.participant.session_token },
+      });
+      assert(kickRes.status === 200, 'Owner kick succeeded');
+      const g1Code = await g1Closed;
+      assert(g1Code === 4003, `Kicked participant WS closed with 4003 (got ${g1Code})`);
+
+      const kickedRest = await fetch(`${tBase}/api/rooms/${cMod.room.id}/messages`, {
+        headers: { 'X-Session-Token': jGuest1.participant.session_token },
+      });
+      assert(kickedRest.status === 401, 'Kicked participant session revoked for REST (401)');
+
+      const kickedWsCode = await new Promise<number>((resolve) => {
+        const ws = new WebSocket(`${tWs}/tempchat-ws`);
+        ws.on('open', () => {
+          ws.send(JSON.stringify({
+            type: 'AUTH',
+            roomId: cMod.room.id,
+            participantId: jGuest1.participant.id,
+            sessionToken: jGuest1.participant.session_token,
+          }));
+        });
+        ws.on('close', (code) => resolve(code));
+      });
+      assert(kickedWsCode === 4003, `Kicked participant WS re-auth blocked with 4003 (got ${kickedWsCode})`);
+
+      // Owner leaves while Guest2 remains -> room stays active & ownership transfers to Guest2
+      let transferredOwnerId = '';
+      wsG2.on('message', (raw) => {
+        const d = JSON.parse(raw.toString());
+        if (d.type === 'OWNER_CHANGED') transferredOwnerId = d.ownerId;
+      });
+      await fetch(`${tBase}/api/rooms/${cMod.room.id}/leave`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': cMod.participant.session_token },
+        body: JSON.stringify({ participantId: cMod.participant.id }),
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      assert(transferredOwnerId === jGuest2.participant.id, 'Ownership transferred to oldest remaining participant');
+
+      // Mutation rate limits (edit & reactions) + spoofed X-Forwarded-For ignored
+      const modMsg = await (await fetch(`${tBase}/api/rooms/${cMod.room.id}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': jGuest2.participant.session_token },
+        body: JSON.stringify({ participantId: jGuest2.participant.id, content: 'Rate test' }),
+      })).json();
+      let hitEdit429 = false;
+      for (let i = 0; i < 12; i++) {
+        const r = await fetch(`${tBase}/api/rooms/${cMod.room.id}/messages/${modMsg.id}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Session-Token': jGuest2.participant.session_token,
+            'X-Forwarded-For': `1.2.3.${i}`,
+          },
+          body: JSON.stringify({ participantId: jGuest2.participant.id, content: `Edit ${i}` }),
+        });
+        if (r.status === 429) hitEdit429 = true;
+      }
+      assert(hitEdit429, 'Edit endpoint rate-limited (429) even with spoofed X-Forwarded-For');
+
+      // New owner (Guest2) can delete room
+      const g2Del = await fetch(`${tBase}/api/rooms/${cMod.room.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Session-Token': jGuest2.participant.session_token },
+      });
+      assert(g2Del.status === 200, 'New owner after transfer can delete room');
+      wsOwner.close();
+      wsG2.close();
 
       // Auto-expiry closes WS & cleans maps
       const c2 = await (await fetch(`${tBase}/api/rooms`, {
@@ -507,7 +636,7 @@ async function verify() {
       });
       const expCode = await closedExpired;
       assert(gotExpired && expCode === 4000, `Room expiry broadcast EXPIRED and closed socket (${expCode})`);
-      // c1 is still active (10m TTL); c2 must be completely purged from rooms, token index, and sockets
+      // c1 is still active (10m TTL); c2, cBurn, cMod must all be purged
       assert(core.stats().rooms === 1 && core.stats().tokens === 1 && core.stats().socketRooms === 0, 'Expired room/token/socket maps cleaned immediately');
     } finally {
       await core.close();

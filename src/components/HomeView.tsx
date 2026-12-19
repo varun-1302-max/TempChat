@@ -1,11 +1,11 @@
 import React, { useState } from 'react';
 import { Emblem } from './Emblem';
-import { EXPIRATION_OPTIONS } from '../types';
+import { EXPIRATION_OPTIONS, type RoomOptions } from '../types';
 import { sounds } from '../services/sound';
 import { ChatService } from '../services/chatService';
 
 interface HomeViewProps {
-  onCreateRoom: (nickname: string, durationMinutes: number) => Promise<void>;
+  onCreateRoom: (nickname: string, durationMinutes: number, options?: RoomOptions) => Promise<void>;
   onJoinRoom: (token: string, nickname?: string) => Promise<void>;
   isLoading: boolean;
   error?: string | null;
@@ -38,7 +38,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
     try {
       sounds.playJoin();
-      await onCreateRoom(trimmed, selectedDuration);
+      await onCreateRoom(trimmed, selectedDuration, {
+        burnOnExit,
+        typingEnabled: liveTyping,
+      });
     } catch (err: any) {
       setValidationError(err.message || 'Failed to create room');
     }

@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react'
 import { Navbar } from './components/Navbar';
 import { HomeView } from './components/HomeView';
 import { ChatService } from './services/chatService';
-import type { Room, Participant } from './types';
+import type { Room, Participant, RoomOptions } from './types';
 
 const ChatRoomView = lazy(() =>
   import('./components/ChatRoomView').then((m) => ({ default: m.ChatRoomView }))
@@ -23,6 +23,7 @@ export default function App() {
   const [appState, setAppState] = useState<AppState>('home');
   const [currentRoom, setCurrentRoom] = useState<Room | null>(null);
   const [currentParticipant, setCurrentParticipant] = useState<Participant | null>(null);
+  const [expiredReason, setExpiredReason] = useState<string | undefined>(undefined);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -120,11 +121,12 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, [handleUrlRoute]);
 
-  const handleCreateRoom = async (nickname: string, durationMinutes: number) => {
+  const handleCreateRoom = async (nickname: string, durationMinutes: number, options?: RoomOptions) => {
     setIsLoading(true);
     setError(null);
+    setExpiredReason(undefined);
     try {
-      const { room, participant } = await ChatService.createRoom(nickname, durationMinutes);
+      const { room, participant } = await ChatService.createRoom(nickname, durationMinutes, options);
       setCurrentRoom(room);
       setCurrentParticipant(participant);
       setAppState('chat');
@@ -185,6 +187,14 @@ export default function App() {
   const handleRoomExpired = useCallback(() => {
     setCurrentRoom(null);
     setCurrentParticipant(null);
+    setExpiredReason(undefined);
+    setAppState('expired');
+  }, []);
+
+  const handleRoomRemoved = useCallback(() => {
+    setCurrentRoom(null);
+    setCurrentParticipant(null);
+    setExpiredReason('You were removed from this room by the room owner.');
     setAppState('expired');
   }, []);
 
@@ -230,12 +240,13 @@ export default function App() {
               participant={currentParticipant}
               onLeaveRoom={handleLeaveRoom}
               onRoomExpired={handleRoomExpired}
+              onRoomRemoved={handleRoomRemoved}
               onRoomDeleted={handleRoomDeleted}
             />
           )}
 
           {appState === 'expired' && (
-            <RoomExpiredView onBackHome={handleBackHome} />
+            <RoomExpiredView onBackHome={handleBackHome} reason={expiredReason} />
           )}
         </Suspense>
       </main>

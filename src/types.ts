@@ -4,6 +4,14 @@ export interface Room {
   expires_at: string;
   last_activity_at: string;
   created_at: string;
+  owner_id?: string;
+  burn_on_exit?: boolean;
+  typing_enabled?: boolean;
+}
+
+export interface RoomOptions {
+  burnOnExit?: boolean;
+  typingEnabled?: boolean;
 }
 
 export interface Participant {

@@ -8,6 +8,9 @@ export interface Room {
   expires_at: string;
   last_activity_at: string;
   created_at: string;
+  owner_id?: string;
+  burn_on_exit?: boolean;
+  typing_enabled?: boolean;
 }
 
 export interface Participant {
@@ -54,6 +57,7 @@ export interface TypingUser {
 interface RoomStore {
   room: Room;
   participants: Map<string, Participant>;
+  revokedSessionTokens: Set<string>;
   messages: Message[];
   deliveredByMessage: Map<string, Set<string>>;
   typingUsers: Map<string, TypingUser>;
@@ -81,6 +85,7 @@ export interface TempChatCoreOptions {
   minDurationMinutes?: number;
   maxDurationMinutes?: number;
   allowedOrigin?: string;
+  trustProxy?: boolean;
 }
 
 const TOKEN_CHARS = '23456789abcdefghjkmnpqrstuvwxyz';
@@ -92,6 +97,7 @@ const ROUTE_ROOM_JOIN = /^\/api\/rooms\/([^/]+)\/join$/;
 const ROUTE_ROOM_MESSAGES = /^\/api\/rooms\/([^/]+)\/messages$/;
 const ROUTE_ROOM_MESSAGE_ID = /^\/api\/rooms\/([^/]+)\/messages\/([^/]+)$/;
 const ROUTE_ROOM_MESSAGE_REACTIONS = /^\/api\/rooms\/([^/]+)\/messages\/([^/]+)\/reactions$/;
+const ROUTE_ROOM_REMOVE_PARTICIPANT = /^\/api\/rooms\/([^/]+)\/participants\/([^/]+)\/remove$/;
 const ROUTE_ROOM_LEAVE = /^\/api\/rooms\/([^/]+)\/leave$/;
 const MAX_DISTINCT_REACTIONS_PER_MSG = 50;
 
@@ -131,6 +137,11 @@ export function isValidEmojiReaction(raw: unknown): raw is string {
 
 const RATE_WINDOW_MS = 3000;
 const MSG_RATE_LIMIT = 5;
+const MUTATION_WINDOW_MS = 10_000;
+const EDIT_RATE_LIMIT = 10;
+const DELETE_MSG_RATE_LIMIT = 10;
+const REACTION_RATE_LIMIT = 20;
+const MODERATION_RATE_LIMIT = 10;
 const CREATE_ROOM_WINDOW_MS = 60_000;
 const CREATE_ROOM_LIMIT = 15;
 const JOIN_ROOM_WINDOW_MS = 60_000;
@@ -138,6 +149,7 @@ const JOIN_ROOM_LIMIT = 30;
 const TYPING_TTL_MS = 3000;
 const WS_CLOSE_EXPIRED = 4000;
 const WS_CLOSE_UNAUTHORIZED = 4001;
+const WS_CLOSE_REMOVED = 4003;
 
 class SlidingWindowLimiter {
   private buckets = new Map<string, number[]>();
@@ -223,10 +235,12 @@ function safeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
 
-function getClientIp(req: IncomingMessage): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
+function getClientIp(req: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const fwd = req.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) {
+      return fwd.split(',')[0].trim();
+    }
   }
   return req.socket?.remoteAddress || 'unknown';
 }
@@ -330,6 +344,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
   const minDurationMinutes = options.minDurationMinutes ?? 1;
   const maxDurationMinutes = options.maxDurationMinutes ?? 1440;
   const allowedOrigin = options.allowedOrigin ?? process.env.ALLOWED_ORIGIN ?? '';
+  const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === 'true';
 
   const rooms = new Map<string, RoomStore>();
   const tokenToRoomId = new Map<string, string>();
@@ -337,6 +352,10 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
   const activeParticipantSockets = new Map<string, number>();
 
   const messageLimiter = new SlidingWindowLimiter(MSG_RATE_LIMIT, RATE_WINDOW_MS);
+  const editLimiter = new SlidingWindowLimiter(EDIT_RATE_LIMIT, MUTATION_WINDOW_MS);
+  const deleteMsgLimiter = new SlidingWindowLimiter(DELETE_MSG_RATE_LIMIT, MUTATION_WINDOW_MS);
+  const reactionLimiter = new SlidingWindowLimiter(REACTION_RATE_LIMIT, MUTATION_WINDOW_MS);
+  const moderationLimiter = new SlidingWindowLimiter(MODERATION_RATE_LIMIT, MUTATION_WINDOW_MS);
   const createRoomLimiter = new SlidingWindowLimiter(CREATE_ROOM_LIMIT, CREATE_ROOM_WINDOW_MS);
   const joinRoomLimiter = new SlidingWindowLimiter(JOIN_ROOM_LIMIT, JOIN_ROOM_WINDOW_MS);
 
@@ -466,6 +485,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
 
   function verifyParticipant(store: RoomStore, participantId: string, sessionToken: string): Participant | null {
     if (!participantId || !sessionToken) return null;
+    if (store.revokedSessionTokens.has(sessionToken)) return null;
     const participant = store.participants.get(participantId);
     if (!participant) return null;
     if (!safeEqual(participant.session_token, sessionToken)) return null;
@@ -473,14 +493,56 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
   }
 
   function verifyRoomSession(store: RoomStore, sessionToken: string): Participant | null {
-    if (!sessionToken) return null;
+    if (!sessionToken || store.revokedSessionTokens.has(sessionToken)) return null;
     for (const p of store.participants.values()) {
       if (safeEqual(p.session_token, sessionToken)) return p;
     }
     return null;
   }
 
-  function removeParticipant(roomId: string, participantId: string): void {
+  function closeParticipantSockets(roomId: string, participantId: string, code: number, reason: string): void {
+    const list = socketsByRoom.get(roomId);
+    if (!list) return;
+    for (const client of list) {
+      if (client.participantId === participantId) {
+        list.delete(client);
+        try {
+          client.ws.close(code, reason);
+        } catch {
+          client.ws.terminate();
+        }
+      }
+    }
+    if (list.size === 0) {
+      socketsByRoom.delete(roomId);
+    }
+  }
+
+  function transferOwnershipIfNeeded(store: RoomStore, departedParticipantId: string): void {
+    if (departedParticipantId !== store.creatorId || store.participants.size === 0) return;
+    // Deterministic transfer to oldest remaining eligible participant
+    let nextOwner: Participant | null = null;
+    for (const candidate of store.participants.values()) {
+      if (!nextOwner || Date.parse(candidate.joined_at) < Date.parse(nextOwner.joined_at)) {
+        nextOwner = candidate;
+      }
+    }
+    if (!nextOwner) return;
+    store.creatorId = nextOwner.id;
+    store.room.owner_id = nextOwner.id;
+    broadcastToRoom(store.room.id, {
+      type: 'OWNER_CHANGED',
+      roomId: store.room.id,
+      ownerId: nextOwner.id,
+    });
+    broadcastToRoom(store.room.id, {
+      type: 'SYSTEM',
+      roomId: store.room.id,
+      text: `${nextOwner.nickname} is now the room owner`,
+    });
+  }
+
+  function removeParticipant(roomId: string, participantId: string, reasonText?: string): void {
     const store = rooms.get(roomId);
     if (!store) return;
     const timer = store.disconnectTimers.get(participantId);
@@ -495,10 +557,18 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
     store.typingUsers.delete(participantId);
     activeParticipantSockets.delete(participantId);
 
+    // Burn on Exit: destroy room only when its LAST active participant leaves
+    if (store.participants.size === 0 && store.room.burn_on_exit) {
+      destroyRoomInternal(roomId, true);
+      return;
+    }
+
+    transferOwnershipIfNeeded(store, participantId);
+
     broadcastToRoom(roomId, {
       type: 'SYSTEM',
       roomId,
-      text: `${existing.nickname} left the room`,
+      text: reasonText || `${existing.nickname} left the room`,
     });
     broadcastToRoom(roomId, {
       type: 'PARTICIPANTS',
@@ -545,6 +615,10 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
       }
     }
     messageLimiter.prune(now);
+    editLimiter.prune(now);
+    deleteMsgLimiter.prune(now);
+    reactionLimiter.prune(now);
+    moderationLimiter.prune(now);
     createRoomLimiter.prune(now);
     joinRoomLimiter.prune(now);
   }, cleanupIntervalMs);
@@ -632,7 +706,9 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         const participant = verifyParticipant(store, participantId, sessionToken);
         if (!participant) {
           clearTimeout(authTimer);
-          ws.close(WS_CLOSE_UNAUTHORIZED, 'Invalid session');
+          const closeCode = store.revokedSessionTokens.has(sessionToken) ? WS_CLOSE_REMOVED : WS_CLOSE_UNAUTHORIZED;
+          const closeReason = closeCode === WS_CLOSE_REMOVED ? 'Removed by room owner' : 'Invalid session';
+          ws.close(closeCode, closeReason);
           return;
         }
 
@@ -713,6 +789,9 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         return;
       }
       if (data.type === 'TYPING') {
+        if (currentStore.room.typing_enabled === false) {
+          return;
+        }
         const isTyping =
           typeof data.isTyping === 'boolean'
             ? data.isTyping
@@ -812,7 +891,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
     try {
       // CREATE ROOM: POST /api/rooms
       if (req.method === 'POST' && pathname === '/api/rooms') {
-        if (!createRoomLimiter.allow(getClientIp(req))) {
+        if (!createRoomLimiter.allow(getClientIp(req, trustProxy))) {
           sendJson(req, res, 429, { error: 'Too many rooms created. Please wait a moment.' });
           return true;
         }
@@ -837,6 +916,9 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           return true;
         }
 
+        const burnOnExit = typeof body.burnOnExit === 'boolean' ? body.burnOnExit : true;
+        const typingEnabled = typeof body.typingEnabled === 'boolean' ? body.typingEnabled : true;
+
         const token = uniqueRoomToken();
         if (!token) {
           sendJson(req, res, 503, { error: 'Failed to allocate room code' });
@@ -844,6 +926,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         }
 
         const id = crypto.randomUUID();
+        const participantId = crypto.randomUUID();
         const now = new Date();
         const expiresAt = new Date(now.getTime() + duration * 60 * 1000);
 
@@ -853,10 +936,13 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           expires_at: expiresAt.toISOString(),
           last_activity_at: now.toISOString(),
           created_at: now.toISOString(),
+          owner_id: participantId,
+          burn_on_exit: burnOnExit,
+          typing_enabled: typingEnabled,
         };
 
         const participant: Participant = {
-          id: crypto.randomUUID(),
+          id: participantId,
           room_id: id,
           nickname,
           session_token: generateSessionToken(),
@@ -867,6 +953,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         rooms.set(id, {
           room,
           participants: new Map([[participant.id, participant]]),
+          revokedSessionTokens: new Set(),
           messages: [],
           deliveredByMessage: new Map(),
           typingUsers: new Map(),
@@ -882,7 +969,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
       // JOIN ROOM: POST /api/rooms/:token/join
       const joinMatch = req.method === 'POST' ? pathname.match(ROUTE_ROOM_JOIN) : null;
       if (joinMatch) {
-        if (!joinRoomLimiter.allow(getClientIp(req))) {
+        if (!joinRoomLimiter.allow(getClientIp(req, trustProxy))) {
           sendJson(req, res, 429, { error: 'Too many join attempts. Please wait a moment.' });
           return true;
         }
@@ -1093,6 +1180,11 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           sendJson(req, res, 401, { error: 'Valid participant session required' });
           return true;
         }
+        const clientIp = getClientIp(req, trustProxy);
+        if (!editLimiter.allow(participant.id) || !editLimiter.allow(`ip:${clientIp}`)) {
+          sendJson(req, res, 429, { error: 'Too many edits. Please wait a moment.' });
+          return true;
+        }
         const msg = store.messages.find((m) => m.id === messageId);
         if (!msg) {
           sendJson(req, res, 404, { error: 'Message not found' });
@@ -1138,6 +1230,11 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           sendJson(req, res, 401, { error: 'Valid participant session required' });
           return true;
         }
+        const clientIp = getClientIp(req, trustProxy);
+        if (!deleteMsgLimiter.allow(participant.id) || !deleteMsgLimiter.allow(`ip:${clientIp}`)) {
+          sendJson(req, res, 429, { error: 'Too many deletions. Please wait a moment.' });
+          return true;
+        }
         const msg = store.messages.find((m) => m.id === messageId);
         if (!msg) {
           sendJson(req, res, 404, { error: 'Message not found' });
@@ -1177,6 +1274,11 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           sendJson(req, res, 401, { error: 'Valid participant session required' });
           return true;
         }
+        const clientIp = getClientIp(req, trustProxy);
+        if (!reactionLimiter.allow(participant.id) || !reactionLimiter.allow(`ip:${clientIp}`)) {
+          sendJson(req, res, 429, { error: 'Too many reactions. Please wait a moment.' });
+          return true;
+        }
         const emoji = body.emoji;
         if (!isValidEmojiReaction(emoji)) {
           sendJson(req, res, 400, { error: 'Invalid Unicode emoji reaction' });
@@ -1207,6 +1309,52 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         msg.reactions = Object.keys(reactions).length > 0 ? reactions : undefined;
         broadcastToRoom(roomId, { type: 'MESSAGE_UPDATED', roomId, message: msg });
         sendJson(req, res, 200, msg);
+        return true;
+      }
+
+      // REMOVE / KICK PARTICIPANT (owner-only): POST /api/rooms/:roomId/participants/:participantId/remove
+      const removeMatch = req.method === 'POST' ? pathname.match(ROUTE_ROOM_REMOVE_PARTICIPANT) : null;
+      if (removeMatch) {
+        const [, roomId, targetId] = removeMatch;
+        if (!UUID_RE.test(roomId) || !UUID_RE.test(targetId)) {
+          sendJson(req, res, 404, { error: 'Room or participant not found' });
+          return true;
+        }
+        const store = rooms.get(roomId);
+        if (!store || isExpired(store.room)) {
+          if (store) destroyRoomInternal(roomId, true);
+          sendJson(req, res, 404, { error: 'Room expired or not found' });
+          return true;
+        }
+        const caller = verifyRoomSession(store, getHeaderToken(req));
+        if (!caller) {
+          sendJson(req, res, 401, { error: 'Valid room session token required' });
+          return true;
+        }
+        if (!moderationLimiter.allow(caller.id)) {
+          sendJson(req, res, 429, { error: 'Too many moderation actions. Please wait a moment.' });
+          return true;
+        }
+        if (caller.id !== store.creatorId) {
+          sendJson(req, res, 403, { error: 'Only the room owner can remove participants' });
+          return true;
+        }
+        if (targetId === caller.id) {
+          sendJson(req, res, 400, { error: 'Owner cannot remove themselves; leave or delete the room instead' });
+          return true;
+        }
+        const target = store.participants.get(targetId);
+        if (!target) {
+          sendJson(req, res, 404, { error: 'Participant not found' });
+          return true;
+        }
+
+        // Revoke session server-side BEFORE closing WebSocket
+        store.revokedSessionTokens.add(target.session_token);
+        closeParticipantSockets(roomId, targetId, WS_CLOSE_REMOVED, 'Removed by room owner');
+        removeParticipant(roomId, targetId, `${target.nickname} was removed by the room owner`);
+
+        sendJson(req, res, 200, { success: true, removedParticipantId: targetId });
         return true;
       }
 
@@ -1258,7 +1406,7 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
         return true;
       }
 
-      // DESTROY ROOM: DELETE /api/rooms/:roomId
+      // DESTROY ROOM (owner-only): DELETE /api/rooms/:roomId
       const delMatch = req.method === 'DELETE' ? pathname.match(ROUTE_ROOM_TOKEN) : null;
       if (delMatch) {
         const roomId = delMatch[1];
@@ -1273,9 +1421,14 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
           return true;
         }
 
-        const sessionToken = getHeaderToken(req);
-        if (!verifyRoomSession(store, sessionToken)) {
+        const caller = verifyRoomSession(store, getHeaderToken(req));
+        if (!caller) {
           sendJson(req, res, 401, { error: 'Valid room session token required' });
+          return true;
+        }
+
+        if (caller.id !== store.creatorId) {
+          sendJson(req, res, 403, { error: 'Only the room owner can delete this room' });
           return true;
         }
 
@@ -1316,6 +1469,10 @@ export function createTempChatCore(options: TempChatCoreOptions = {}) {
     }
     socketsByRoom.clear();
     messageLimiter.clear();
+    editLimiter.clear();
+    deleteMsgLimiter.clear();
+    reactionLimiter.clear();
+    moderationLimiter.clear();
     createRoomLimiter.clear();
     joinRoomLimiter.clear();
 

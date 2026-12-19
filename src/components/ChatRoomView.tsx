@@ -17,6 +17,7 @@ interface ChatRoomViewProps {
   participant: Participant;
   onLeaveRoom: () => void;
   onRoomExpired: () => void;
+  onRoomRemoved?: () => void;
   onRoomDeleted?: () => void;
 }
 
@@ -146,10 +147,12 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
   participant,
   onLeaveRoom,
   onRoomExpired,
+  onRoomRemoved,
   onRoomDeleted,
 }) => {
   const [messages, setMessages] = useState<Message[]>([]);
   const [participants, setParticipants] = useState<{ id: string; nickname: string; online?: boolean }[]>([]);
+  const [ownerId, setOwnerId] = useState<string | undefined>(room.owner_id);
   const [typingUsers, setTypingUsers] = useState<TypingUser[]>([]);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connected');
   const [reconnectNonce, setReconnectNonce] = useState(0);
@@ -304,6 +307,13 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
       onTyping: (typers) => {
         setTypingUsers(typers);
       },
+      onOwnerChanged: (nextOwnerId) => {
+        setOwnerId(nextOwnerId);
+      },
+      onRemoved: () => {
+        if (onRoomRemoved) onRoomRemoved();
+        else onRoomExpired();
+      },
       onRoomExpired: triggerExpired,
       onConnectionStatus: (status) => {
         setConnectionStatus(status);
@@ -314,7 +324,7 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
       active = false;
       unsubscribe();
     };
-  }, [room, participant, triggerExpired, reconnectNonce]);
+  }, [room, participant, triggerExpired, onRoomExpired, onRoomRemoved, reconnectNonce]);
 
   const sendWithOptimistic = useCallback(
     async (content: string, existingClientId?: string, replyToId?: string) => {
@@ -462,10 +472,25 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
 
   const handleTypingChange = useCallback(
     (isTyping: boolean) => {
+      if (room.typing_enabled === false) return;
       ChatService.sendTyping(room, participant, isTyping);
     },
     [room, participant]
   );
+
+  const handleRemoveParticipant = useCallback(
+    async (targetId: string, targetNick: string) => {
+      try {
+        await ChatService.removeParticipant(room, participant, targetId);
+        showToast(`${targetNick} was removed.`);
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to remove participant');
+      }
+    },
+    [room, participant, showToast]
+  );
+
+  const isOwner = !ownerId || ownerId === participant.id;
 
   const handleOpenShareModal = useCallback(() => {
     setShowShareModal(true);
@@ -480,9 +505,8 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
         if (onRoomDeleted) onRoomDeleted();
         else onLeaveRoom();
       }, 300);
-    } catch {
-      if (onRoomDeleted) onRoomDeleted();
-      else onLeaveRoom();
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to delete room');
     }
   };
 
@@ -596,19 +620,32 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
               <span className="material-symbols-outlined text-[20px]">share</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setShowPurgeModal(true)}
-              title="Delete Chat Room"
-              className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface-variant hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
-            >
-              <span className="material-symbols-outlined text-[20px]">delete</span>
-            </button>
+            {isOwner ? (
+              <button
+                type="button"
+                onClick={() => setShowPurgeModal(true)}
+                title="Delete Room for Everyone"
+                aria-label="Delete Room for Everyone"
+                className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface-variant hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
+              >
+                <span className="material-symbols-outlined text-[20px]">delete</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onLeaveRoom}
+                title="Leave Room"
+                aria-label="Leave Room"
+                className="w-9 h-9 rounded-full flex items-center justify-center text-on-surface-variant hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
+              >
+                <span className="material-symbols-outlined text-[20px]">logout</span>
+              </button>
+            )}
           </div>
 
           {/* Participants Presence Popover */}
           {showPresencePopover && (
-            <div className="absolute top-16 left-4 sm:left-16 mt-1 w-60 bg-surface border border-outline-variant/70 rounded-2xl shadow-xl p-3 z-30 animate-pop-in">
+            <div className="absolute top-16 left-4 sm:left-16 mt-1 w-64 bg-surface border border-outline-variant/70 rounded-2xl shadow-xl p-3 z-30 animate-pop-in">
               <div className="flex items-center justify-between mb-2">
                 <span className="text-xs font-bold text-on-surface">
                   Participants ({activeCount})
@@ -623,25 +660,47 @@ export const ChatRoomView: React.FC<ChatRoomViewProps> = ({
                 </button>
               </div>
               <ul className="space-y-1.5 max-h-48 overflow-y-auto">
-                {(participants.length > 0 ? participants : [{ id: participant.id, nickname: participant.nickname, online: true }]).map((p) => (
-                  <li key={p.id} className="flex items-center justify-between text-xs py-1 px-1.5 rounded-lg hover:bg-surface-container">
-                    <span className="truncate font-medium text-on-surface">
-                      {p.nickname} {p.id === participant.id ? '(you)' : ''}
-                    </span>
-                    <span
-                      className={`inline-flex items-center gap-1 text-[10px] font-medium ${
-                        p.online === false ? 'text-amber-500' : 'text-emerald-500'
-                      }`}
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          p.online === false ? 'bg-amber-500' : 'bg-emerald-500'
-                        }`}
-                      />
-                      {p.online === false ? 'away' : 'online'}
-                    </span>
-                  </li>
-                ))}
+                {(participants.length > 0 ? participants : [{ id: participant.id, nickname: participant.nickname, online: true }]).map((p) => {
+                  const pIsOwner = ownerId ? p.id === ownerId : p.id === participant.id;
+                  return (
+                    <li key={p.id} className="flex items-center justify-between gap-2 text-xs py-1 px-1.5 rounded-lg hover:bg-surface-container">
+                      <span className="truncate font-medium text-on-surface flex items-center gap-1 min-w-0">
+                        <span className="truncate">{p.nickname}</span>
+                        {p.id === participant.id && <span className="text-on-surface-variant">(you)</span>}
+                        {pIsOwner && (
+                          <span className="px-1.5 py-0.2 rounded-full bg-primary/15 text-primary text-[9px] font-semibold uppercase flex-shrink-0">
+                            Owner
+                          </span>
+                        )}
+                      </span>
+                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] font-medium ${
+                            p.online === false ? 'text-amber-500' : 'text-emerald-500'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              p.online === false ? 'bg-amber-500' : 'bg-emerald-500'
+                            }`}
+                          />
+                          {p.online === false ? 'away' : 'online'}
+                        </span>
+                        {isOwner && p.id !== participant.id && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoveParticipant(p.id, p.nickname)}
+                            title={`Remove ${p.nickname}`}
+                            aria-label={`Remove ${p.nickname}`}
+                            className="text-[10px] text-rose-500 hover:underline font-semibold"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}

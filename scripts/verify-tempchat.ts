@@ -235,13 +235,149 @@ async function runTests() {
   await new Promise(r => setTimeout(r, 25));
   assert(aliceSystemEvents.some(e => e.includes('Bob left')), 'Alice notified that Bob left the room');
 
-  // Destroy / Expire Room
-  await ChatService.destroyRoom(room);
+  // Destroy / Expire Room (as owner)
+  await ChatService.destroyRoom(room, alice.session_token);
   const afterDestroy = await ChatService.getRoomByToken(room.room_token);
   assert(afterDestroy === null, 'Room and records permanently purged upon destruction');
 
   const historyAfterDestroy = await ChatService.getMessages(room.id);
   assert(historyAfterDestroy.length === 0, 'All room messages permanently erased');
+
+  // --- Slice 3A Final Fixes Regression Tests ---
+  console.log('\n--- Testing Slice 3A Local Kick, Owner Auth & Session Preservation ---');
+  const ownerTab = new StorageMock();
+  const targetTab = new StorageMock();
+  const bystanderTab = new StorageMock();
+
+  currentTabSessionStorage = ownerTab;
+  const { room: s3Room, participant: s3Owner } = await ChatService.createRoom('Owner3A', 10);
+  currentTabSessionStorage = targetTab;
+  const { participant: s3Target } = await ChatService.joinRoom(s3Room.room_token, 'Target3A');
+  currentTabSessionStorage = bystanderTab;
+  const { participant: s3Bystander } = await ChatService.joinRoom(s3Room.room_token, 'Bystander3A');
+
+  let ownerRemoved = false;
+  let targetRemoved = false;
+  let bystanderRemoved = false;
+
+  const uO = ChatService.subscribeToRoom(s3Room, s3Owner, {
+    onMessage: () => {},
+    onParticipantsUpdate: () => {},
+    onSystemEvent: () => {},
+    onTyping: () => {},
+    onOwnerChanged: () => {},
+    onRemoved: () => { ownerRemoved = true; },
+    onRoomExpired: () => {},
+  });
+  const uT = ChatService.subscribeToRoom(s3Room, s3Target, {
+    onMessage: () => {},
+    onParticipantsUpdate: () => {},
+    onSystemEvent: () => {},
+    onTyping: () => {},
+    onOwnerChanged: () => {},
+    onRemoved: () => { targetRemoved = true; },
+    onRoomExpired: () => {},
+  });
+  const uB = ChatService.subscribeToRoom(s3Room, s3Bystander, {
+    onMessage: () => {},
+    onParticipantsUpdate: () => {},
+    onSystemEvent: () => {},
+    onTyping: () => {},
+    onOwnerChanged: () => {},
+    onRemoved: () => { bystanderRemoved = true; },
+    onRoomExpired: () => {},
+  });
+
+  currentTabSessionStorage = targetTab;
+  await ChatService.removeParticipant(s3Room, s3Owner, s3Target.id);
+  await new Promise(r => setTimeout(r, 25));
+  assert(targetRemoved && !ownerRemoved && !bystanderRemoved, 'Local fallback kick affects only target participant');
+
+  // Non-owner cannot destroy local fallback room (even with spoofed room.owner_id)
+  let nonOwnerBlocked = false;
+  currentTabSessionStorage = bystanderTab;
+  try {
+    await ChatService.destroyRoom({ ...s3Room, owner_id: s3Bystander.id }, s3Bystander.session_token);
+  } catch (err: any) {
+    if (err.message.includes('Only the room owner')) nonOwnerBlocked = true;
+  }
+  assert(nonOwnerBlocked, 'Non-owner cannot destroy local fallback room even with spoofed owner_id');
+  assert((await ChatService.getRoomByToken(s3Room.room_token)) !== null, 'Room survives unauthorized local destroy attempt');
+
+  // Legacy room without owner_id rejects deletion (does not grant everyone permission)
+  const rawRooms = JSON.parse(localStorage.getItem('tempchat_local_rooms') || '[]');
+  const legacyRoom = { id: 'legacy-room-1', room_token: 'tc-lgcy-0001', expires_at: new Date(Date.now() + 600_000).toISOString(), last_activity_at: new Date().toISOString(), created_at: new Date().toISOString() };
+  rawRooms.push(legacyRoom);
+  localStorage.setItem('tempchat_local_rooms', JSON.stringify(rawRooms));
+  let legacyBlocked = false;
+  try {
+    await ChatService.destroyRoom(legacyRoom, s3Owner.session_token);
+  } catch (err: any) {
+    if (err.message.includes('Only the room owner')) legacyBlocked = true;
+  }
+  assert(legacyBlocked, 'Legacy local room without owner_id rejects deletion');
+
+  // Owner can destroy local fallback room
+  currentTabSessionStorage = ownerTab;
+  await ChatService.destroyRoom(s3Room, s3Owner.session_token);
+  assert((await ChatService.getRoomByToken(s3Room.room_token)) === null, 'Owner can destroy local fallback room');
+
+  uO();
+  uT();
+  uB();
+
+  // Server 403 and network failure preserve local sessionStorage state
+  const origWindowLocation = (globalThis as any).location;
+  const origFetchForDestroy = globalThis.fetch;
+  try {
+    const sessTab = new StorageMock();
+    currentTabSessionStorage = sessTab;
+    (globalThis as any).location = { host: 'localhost:3000', origin: 'http://localhost:3000', protocol: 'http:' };
+
+    const srvRoom = { id: '11111111-1111-1111-1111-111111111111', room_token: 'tc-srv1-0001', expires_at: new Date(Date.now() + 600_000).toISOString(), last_activity_at: new Date().toISOString(), created_at: new Date().toISOString() };
+    const srvPart = { id: '22222222-2222-2222-2222-222222222222', room_id: srvRoom.id, nickname: 'Guest', session_token: 'tok-guest-123', joined_at: new Date().toISOString(), last_seen_at: new Date().toISOString() };
+    sessTab.setItem(`tempchat_session_${srvRoom.id}`, JSON.stringify(srvPart));
+
+    globalThis.fetch = (async () => ({
+      ok: false,
+      status: 403,
+      json: async () => ({ error: 'Only the room owner can delete this room' }),
+    })) as unknown as typeof fetch;
+
+    let got403 = false;
+    try {
+      await ChatService.destroyRoom(srvRoom, srvPart.session_token);
+    } catch (err: any) {
+      if (err.message.includes('Only the room owner')) got403 = true;
+    }
+    assert(got403 && sessTab.getItem(`tempchat_session_${srvRoom.id}`) !== null, 'Server 403 preserves local sessionStorage state');
+
+    // Network failure also preserves local sessionStorage state
+    globalThis.fetch = (async () => {
+      throw new Error('Network down');
+    }) as unknown as typeof fetch;
+
+    // Seed room as server-backed via a mock 200 GET
+    const origFetch2 = globalThis.fetch;
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => srvRoom,
+    })) as unknown as typeof fetch;
+    await ChatService.getRoomByToken(srvRoom.room_token);
+    globalThis.fetch = origFetch2;
+
+    let gotNetErr = false;
+    try {
+      await ChatService.destroyRoom(srvRoom, srvPart.session_token);
+    } catch (err: any) {
+      if (err.message.includes('Unable to reach server')) gotNetErr = true;
+    }
+    assert(gotNetErr && sessTab.getItem(`tempchat_session_${srvRoom.id}`) !== null, 'Network failure preserves local sessionStorage state');
+  } finally {
+    (globalThis as any).location = origWindowLocation;
+    globalThis.fetch = origFetchForDestroy;
+  }
 
   // Unauthorized & Expired Room Tests
   console.log('\n--- Testing Unauthorized & Expired Room Access ---');

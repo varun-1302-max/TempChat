@@ -1,4 +1,4 @@
-import type { Room, Participant, Message, TypingUser } from '../types';
+import type { Room, Participant, Message, TypingUser, RoomOptions } from '../types';
 import {
   generateRoomToken,
   generateSessionToken,
@@ -20,6 +20,8 @@ export interface RoomSubscriptionCallbacks {
   onParticipantsUpdate: (participants: { id: string; nickname: string; online?: boolean }[]) => void;
   onSystemEvent: (text: string) => void;
   onTyping: (typingUsers: TypingUser[]) => void;
+  onOwnerChanged?: (ownerId: string) => void;
+  onRemoved?: () => void;
   onRoomExpired: () => void;
   onConnectionStatus?: (status: ConnectionStatus) => void;
 }
@@ -72,6 +74,7 @@ const LOCAL_MESSAGES_KEY = 'tempchat_local_messages';
 const MAX_RECONNECT_ATTEMPTS = 12;
 const WS_CLOSE_EXPIRED = 4000;
 const WS_CLOSE_UNAUTHORIZED = 4001;
+const WS_CLOSE_REMOVED = 4003;
 
 function getLocalData<T>(key: string): T[] {
   try {
@@ -118,7 +121,13 @@ try {
   localBroadcastChannel = null;
 }
 
-const activeLocalSubscriptions = new Map<string, Set<RoomSubscriptionCallbacks>>();
+interface LocalSubscriptionEntry {
+  participantId: string;
+  sessionToken: string;
+  callbacks: RoomSubscriptionCallbacks;
+}
+
+const activeLocalSubscriptions = new Map<string, Set<LocalSubscriptionEntry>>();
 const activeLocalTyping = new Map<string, Map<string, TypingUser>>();
 const activeSupabaseChannels = new Map<string, RealtimeChannel>();
 const activeWebSockets = new Map<string, WebSocket>();
@@ -134,19 +143,33 @@ if (localBroadcastChannel) {
     if (!listeners) return;
 
     if (data.type === 'MESSAGE' && data.message) {
-      listeners.forEach((cb) => cb.onMessage(data.message));
+      listeners.forEach((e) => e.callbacks.onMessage(data.message));
     } else if (data.type === 'MESSAGE_UPDATED' && data.message) {
-      listeners.forEach((cb) => cb.onMessageUpdated?.(data.message));
+      listeners.forEach((e) => e.callbacks.onMessageUpdated?.(data.message));
     } else if (data.type === 'MESSAGE_DELETED' && data.messageId) {
-      listeners.forEach((cb) => cb.onMessageDeleted?.(data.messageId, data.deleted_at || new Date().toISOString()));
+      listeners.forEach((e) => e.callbacks.onMessageDeleted?.(data.messageId, data.deleted_at || new Date().toISOString()));
     } else if (data.type === 'SYSTEM' && data.text) {
-      listeners.forEach((cb) => cb.onSystemEvent(data.text));
+      listeners.forEach((e) => e.callbacks.onSystemEvent(data.text));
     } else if (data.type === 'PARTICIPANTS' && data.participants) {
-      listeners.forEach((cb) => cb.onParticipantsUpdate(data.participants));
+      listeners.forEach((e) => e.callbacks.onParticipantsUpdate(data.participants));
     } else if (data.type === 'TYPING' && data.typingUsers) {
-      listeners.forEach((cb) => cb.onTyping(data.typingUsers));
+      listeners.forEach((e) => e.callbacks.onTyping(data.typingUsers));
+    } else if (data.type === 'OWNER_CHANGED' && data.ownerId) {
+      listeners.forEach((e) => e.callbacks.onOwnerChanged?.(data.ownerId));
+    } else if (data.type === 'REMOVED' && typeof data.participantId === 'string' && data.participantId) {
+      // Only kick the matching participant if their record was actually removed from local store
+      const stillPresent = getLocalData<Participant>(LOCAL_PARTICIPANTS_KEY).some(
+        (p) => p.room_id === data.roomId && p.id === data.participantId
+      );
+      if (stillPresent) return;
+      listeners.forEach((e) => {
+        if (e.participantId === data.participantId) {
+          removeStoredSession(data.roomId);
+          e.callbacks.onRemoved?.();
+        }
+      });
     } else if (data.type === 'EXPIRED') {
-      listeners.forEach((cb) => cb.onRoomExpired());
+      listeners.forEach((e) => e.callbacks.onRoomExpired());
     }
   };
 }
@@ -287,9 +310,15 @@ export class ChatService {
   /**
    * Create a new temporary chat room
    */
-  static async createRoom(nickname: string, durationMinutes: number): Promise<{ room: Room; participant: Participant }> {
+  static async createRoom(
+    nickname: string,
+    durationMinutes: number,
+    options?: RoomOptions
+  ): Promise<{ room: Room; participant: Participant }> {
     const cleanNick = sanitizeMessage(nickname).slice(0, 30);
     if (!cleanNick) throw new Error('Nickname is required');
+    const burnOnExit = options?.burnOnExit ?? true;
+    const typingEnabled = options?.typingEnabled ?? true;
 
     const supabase = await ensureSupabaseClient();
 
@@ -338,7 +367,7 @@ export class ChatService {
     // 2. BUILT-IN BACKEND SERVER
     const serverRes = await fetchServer<{ room: Room; participant: Participant }>('/api/rooms', {
       method: 'POST',
-      body: JSON.stringify({ nickname: cleanNick, durationMinutes }),
+      body: JSON.stringify({ nickname: cleanNick, durationMinutes, burnOnExit, typingEnabled }),
     });
 
     if (serverRes.reachable) {
@@ -357,16 +386,20 @@ export class ChatService {
     const now = new Date();
     const expiresAt = new Date(now.getTime() + durationMinutes * 60 * 1000);
 
+    const newPartId = generateUuid();
     const newRoom: Room = {
       id: generateUuid(),
       room_token: token,
       expires_at: expiresAt.toISOString(),
       last_activity_at: now.toISOString(),
       created_at: now.toISOString(),
+      owner_id: newPartId,
+      burn_on_exit: burnOnExit,
+      typing_enabled: typingEnabled,
     };
 
     const newPart: Participant = {
-      id: generateUuid(),
+      id: newPartId,
       room_id: newRoom.id,
       nickname: cleanNick,
       session_token: sessionToken,
@@ -1002,6 +1035,8 @@ export class ChatService {
               callbacks.onParticipantsUpdate(data.participants);
             } else if (data.type === 'TYPING' && data.typingUsers) {
               callbacks.onTyping(data.typingUsers);
+            } else if (data.type === 'OWNER_CHANGED' && data.ownerId) {
+              callbacks.onOwnerChanged?.(data.ownerId);
             } else if (data.type === 'EXPIRED') {
               fireExpired();
             }
@@ -1015,6 +1050,15 @@ export class ChatService {
             activeWebSockets.delete(room.id);
           }
           if (disposed || expiredFired) return;
+
+          if (event.code === WS_CLOSE_REMOVED) {
+            expiredFired = true;
+            clearInterval(expiryInterval);
+            removeStoredSession(room.id);
+            callbacks.onConnectionStatus?.('disconnected');
+            callbacks.onRemoved?.();
+            return;
+          }
 
           if (event.code === WS_CLOSE_EXPIRED || event.code === WS_CLOSE_UNAUTHORIZED) {
             callbacks.onConnectionStatus?.('disconnected');
@@ -1071,13 +1115,19 @@ export class ChatService {
     }
 
     // 3. LOCAL BROADCAST CHANNEL (Offline / Node test fallback only)
-    let roomSubs: Set<RoomSubscriptionCallbacks> | null = null;
+    let roomSubs: Set<LocalSubscriptionEntry> | null = null;
+    let subEntry: LocalSubscriptionEntry | null = null;
     if (!isServerRoom) {
       if (!activeLocalSubscriptions.has(room.id)) {
         activeLocalSubscriptions.set(room.id, new Set());
       }
       roomSubs = activeLocalSubscriptions.get(room.id)!;
-      roomSubs.add(callbacks);
+      subEntry = {
+        participantId: participant.id,
+        sessionToken: participant.session_token,
+        callbacks,
+      };
+      roomSubs.add(subEntry);
 
       const parts = getLocalData<Participant>(LOCAL_PARTICIPANTS_KEY).filter(
         (p) => p.room_id === room.id
@@ -1112,8 +1162,8 @@ export class ChatService {
         }
         ws = null;
       }
-      if (roomSubs) {
-        roomSubs.delete(callbacks);
+      if (roomSubs && subEntry) {
+        roomSubs.delete(subEntry);
         if (roomSubs.size === 0) {
           activeLocalSubscriptions.delete(room.id);
           activeLocalTyping.delete(room.id);
@@ -1130,6 +1180,7 @@ export class ChatService {
     participant: Participant,
     isTyping: boolean
   ): void {
+    if (room.typing_enabled === false) return;
     const supabase = getSupabaseClient();
     if (supabase) {
       const channel = activeSupabaseChannels.get(room.id);
@@ -1182,7 +1233,7 @@ export class ChatService {
 
     const listeners = activeLocalSubscriptions.get(room.id);
     if (listeners) {
-      listeners.forEach((cb) => cb.onTyping(typingArray));
+      listeners.forEach((e) => e.callbacks.onTyping(typingArray));
     }
   }
 
@@ -1344,6 +1395,54 @@ export class ChatService {
   }
 
   /**
+   * Owner-only: remove a participant and revoke their session
+   */
+  static async removeParticipant(
+    room: Room,
+    caller: Participant,
+    targetParticipantId: string
+  ): Promise<void> {
+    const serverRes = await fetchServer(
+      `/api/rooms/${encodeURIComponent(room.id)}/participants/${encodeURIComponent(targetParticipantId)}/remove`,
+      { method: 'POST' },
+      caller.session_token
+    );
+
+    if (serverRes.reachable) {
+      if (!serverRes.ok) {
+        throw new Error(serverRes.error || 'Failed to remove participant');
+      }
+      return;
+    }
+
+    if (serverBackedRooms.has(room.id)) {
+      throw new Error('Unable to reach server.');
+    }
+
+    if (room.owner_id && room.owner_id !== caller.id) {
+      throw new Error('Only the room owner can remove participants');
+    }
+    const parts = getLocalData<Participant>(LOCAL_PARTICIPANTS_KEY);
+    const target = parts.find((p) => p.room_id === room.id && p.id === targetParticipantId);
+    if (!target) return;
+    const remaining = parts.filter((p) => p.id !== targetParticipantId);
+    setLocalData(LOCAL_PARTICIPANTS_KEY, remaining);
+    if (localBroadcastChannel) {
+      localBroadcastChannel.postMessage({ roomId: room.id, type: 'REMOVED', participantId: targetParticipantId });
+      localBroadcastChannel.postMessage({
+        roomId: room.id,
+        type: 'SYSTEM',
+        text: `${target.nickname} was removed by the room owner`,
+      });
+      localBroadcastChannel.postMessage({
+        roomId: room.id,
+        type: 'PARTICIPANTS',
+        participants: remaining.filter((p) => p.room_id === room.id).map((p) => ({ id: p.id, nickname: p.nickname })),
+      });
+    }
+  }
+
+  /**
    * Leave a chat room
    */
   static async leaveRoom(room: Room, participant: Participant): Promise<void> {
@@ -1381,6 +1480,27 @@ export class ChatService {
     const roomTyping = activeLocalTyping.get(room.id);
     if (roomTyping) roomTyping.delete(participant.id);
 
+    const remainingInRoom = parts.filter((p) => p.room_id === room.id);
+    if (remainingInRoom.length === 0 && room.burn_on_exit) {
+      await this.destroyRoom(room, participant.session_token);
+      return;
+    }
+
+    if (room.owner_id === participant.id && remainingInRoom.length > 0) {
+      const nextOwner = remainingInRoom.sort(
+        (a, b) => Date.parse(a.joined_at) - Date.parse(b.joined_at)
+      )[0];
+      const rooms = getLocalData<Room>(LOCAL_ROOMS_KEY);
+      const rIdx = rooms.findIndex((r) => r.id === room.id);
+      if (rIdx >= 0) {
+        rooms[rIdx].owner_id = nextOwner.id;
+        setLocalData(LOCAL_ROOMS_KEY, rooms);
+      }
+      if (localBroadcastChannel) {
+        localBroadcastChannel.postMessage({ roomId: room.id, type: 'OWNER_CHANGED', ownerId: nextOwner.id });
+      }
+    }
+
     if (localBroadcastChannel) {
       localBroadcastChannel.postMessage({
         roomId: room.id,
@@ -1390,15 +1510,13 @@ export class ChatService {
       localBroadcastChannel.postMessage({
         roomId: room.id,
         type: 'PARTICIPANTS',
-        participants: parts
-          .filter((p) => p.room_id === room.id)
-          .map((p) => ({ id: p.id, nickname: p.nickname })),
+        participants: remainingInRoom.map((p) => ({ id: p.id, nickname: p.nickname })),
       });
     }
   }
 
   /**
-   * Delete room and all its records immediately
+   * Delete room and all its records immediately (owner-only)
    */
   static async destroyRoom(room: Room, sessionToken?: string): Promise<void> {
     const token = sessionToken || readStoredSession(room.id)?.session_token;
@@ -1415,24 +1533,44 @@ export class ChatService {
       token
     );
 
-    serverBackedRooms.delete(room.id);
-    removeStoredSession(room.id);
-
     if (serverRes.reachable) {
       if (!serverRes.ok && serverRes.status !== 404) {
         throw new Error(serverRes.error || 'Failed to delete room');
       }
+      serverBackedRooms.delete(room.id);
+      removeStoredSession(room.id);
       return;
     }
 
-    // Local cleanup
+    if (serverBackedRooms.has(room.id)) {
+      throw new Error('Unable to reach server.');
+    }
+
+    // Local fallback: enforce authoritative owner_id against stored room & caller session
+    const allRooms = getLocalData<Room>(LOCAL_ROOMS_KEY);
+    const storedRoom = allRooms.find((r) => r.id === room.id);
+    if (!storedRoom) {
+      removeStoredSession(room.id);
+      return;
+    }
+
+    const allParts = getLocalData<Participant>(LOCAL_PARTICIPANTS_KEY);
+    const caller = token
+      ? allParts.find((p) => p.room_id === room.id && p.session_token === token)
+      : undefined;
+
+    if (!caller || !storedRoom.owner_id || storedRoom.owner_id !== caller.id) {
+      throw new Error('Only the room owner can delete this room');
+    }
+
+    removeStoredSession(room.id);
     setLocalData(
       LOCAL_ROOMS_KEY,
-      getLocalData<Room>(LOCAL_ROOMS_KEY).filter((r) => r.id !== room.id)
+      allRooms.filter((r) => r.id !== room.id)
     );
     setLocalData(
       LOCAL_PARTICIPANTS_KEY,
-      getLocalData<Participant>(LOCAL_PARTICIPANTS_KEY).filter((p) => p.room_id !== room.id)
+      allParts.filter((p) => p.room_id !== room.id)
     );
     setLocalData(
       LOCAL_MESSAGES_KEY,
